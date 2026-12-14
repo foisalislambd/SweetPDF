@@ -103,7 +103,7 @@ PdfDocument::~PdfDocument()
 std::shared_ptr<PdfDocument> PdfDocument::open(const QString &path, const QString &password)
 {
     fz_context *ctx = MuContext::forThread();
-    const QByteArray nativePath = QFile::encodeName(path);
+    const QByteArray nativePath = path.toUtf8();
 
     fz_document *document = nullptr;
     fz_try(ctx)
@@ -208,7 +208,7 @@ void PdfDocument::convertToGrayscale()
 bool PdfDocument::needsPassword(const QString &path)
 {
     fz_context *ctx = MuContext::forThread();
-    const QByteArray nativePath = QFile::encodeName(path);
+    const QByteArray nativePath = path.toUtf8();
 
     fz_document *document = nullptr;
     fz_try(ctx)
@@ -515,7 +515,7 @@ void PdfDocument::saveToFile(const QString &path, const SaveOptions &options) co
     }
 
     const pdf_write_options write = toWriteOptions(effective);
-    const QByteArray nativePath = QFile::encodeName(path);
+    const QByteArray nativePath = path.toUtf8();
 
     fz_try(ctx)
         pdf_save_document(ctx, pdf, nativePath.constData(), &write);
@@ -1055,7 +1055,7 @@ void PdfDocument::appendPagesFrom(const QString &path, const QString &password)
 {
     pdf_document *destination = requirePdf();
     fz_context *ctx = MuContext::forThread();
-    const QByteArray nativePath = QFile::encodeName(path);
+    const QByteArray nativePath = path.toUtf8();
 
     {
         const std::lock_guard<std::mutex> guard(m_parseMutex);
