@@ -19,9 +19,11 @@
 #include <QFileInfo>
 #include <QImage>
 #include <QTemporaryDir>
+#include <QFile>
 
 #include <algorithm>
 #include <cstdio>
+#include <stdexcept>
 
 using namespace sweet::core;
 
@@ -424,6 +426,35 @@ int main(int argc, char *argv[])
                        "flattening keeps every page");
             checkEqual(annotations::onPage(*flattened, 0).size(), qsizetype(0),
                        "the flattened annotation is no longer interactive");
+        }
+
+        // --- Unicode file paths -------------------------------------------
+        std::printf("unicode paths\n");
+        {
+            QTemporaryDir unicodeDir;
+            if (!unicodeDir.isValid())
+                throw std::runtime_error("Could not create temporary directory");
+
+            const QString input = QDir(unicodeDir.path()).filePath(QStringLiteral("Überprüfung.pdf"));
+            const QString output = QDir(unicodeDir.path()).filePath(QStringLiteral("Änderung.pdf"));
+            const QString html = QDir(unicodeDir.path()).filePath(QStringLiteral("Übersicht.html"));
+
+            if (!QFile::copy(source, input))
+                throw std::runtime_error("Could not copy the sample document");
+
+            auto document = PdfDocument::open(input);
+            check(document->isPdf(), "a PDF with a Unicode filename can be opened");
+            check(document->pageCount() > 0, "the document contains pages");
+
+            document->saveToFile(output);
+            check(QFileInfo(output).size() > 0, "a PDF with a Unicode filename is written");
+
+            auto reopened = PdfDocument::open(output);
+            checkEqual(reopened->pageCount(), document->pageCount(),
+                    "the saved Unicode PDF can be reopened");
+
+            exporter::toHtml(*document, html);
+            check(QFileInfo(html).size() > 0, "an HTML export with a Unicode filename is written");
         }
 
         // --- Bookmarks, attachments, labels, search-and-redact ------------
