@@ -1,7 +1,6 @@
 #pragma once
 
 #include <QHash>
-#include <QSet>
 #include <QList>
 #include <QMainWindow>
 #include <QRectF>
@@ -243,7 +242,6 @@ private:
     /// Session the panels were last pointed at, so a zoom tick does not
     /// re-point (and rebuild) every panel.
     QObject *m_panelSession = nullptr;
-    QSet<QObject *> m_connectedSessions;
 
     LayoutMode m_layoutMode = LayoutMode::Comfortable;
     bool m_layoutModeReady = false;

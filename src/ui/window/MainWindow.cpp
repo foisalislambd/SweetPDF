@@ -2244,13 +2244,14 @@ void MainWindow::connectSessionSignals()
     if (!session)
         return;
     // UniqueConnection cannot dedupe lambdas, so remember who is wired up.
-    if (m_connectedSessions.contains(session)) {
+    // The flag lives on the session itself: a set in MainWindow would already
+    // be destroyed when child sessions are torn down, and a destroyed-handler
+    // touching it crashes on shutdown.
+    if (session->property("sweetSignalsConnected").toBool()) {
         syncToolActions();
         return;
     }
-    m_connectedSessions.insert(session);
-    connect(session, &QObject::destroyed, this,
-            [this, session] { m_connectedSessions.remove(session); });
+    session->setProperty("sweetSignalsConnected", true);
 
     // Connections accumulate per session, so every handler must check it is
     // still the current one. Without the guard, Undo fired on every tab that

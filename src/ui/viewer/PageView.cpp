@@ -387,6 +387,11 @@ void PageView::updateFitZoom(bool keepReadingPosition)
     // plain window resize, though, the centre is exactly what to keep: jumping
     // to the top of the current page on every resize tick loses the place.
     const int keepPage = m_session->currentPage();
+    // Only anchor when the centre is actually on a page. During opening the
+    // viewport is resized several times before the fit settles, and anchoring
+    // a background point walks the document away from the first page.
+    keepReadingPosition = keepReadingPosition
+        && pageAt(viewport()->rect().center()) != nullptr;
     if (keepReadingPosition) {
         m_zoomAnchorViewport = viewport()->rect().center();
         m_zoomAnchorScene = mapToScene(m_zoomAnchorViewport);
