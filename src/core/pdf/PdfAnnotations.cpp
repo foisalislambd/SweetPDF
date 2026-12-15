@@ -41,6 +41,10 @@ AnnotationType fromMuType(enum pdf_annot_type type)
         return AnnotationType::Redact;
     case PDF_ANNOT_STAMP:
         return AnnotationType::Stamp;
+    case PDF_ANNOT_POLYGON:
+        return AnnotationType::Polygon;
+    case PDF_ANNOT_POLY_LINE:
+        return AnnotationType::PolyLine;
     case PDF_ANNOT_LINK:
         return AnnotationType::Link;
     case PDF_ANNOT_WIDGET:
@@ -77,6 +81,10 @@ enum pdf_annot_type toMuType(AnnotationType type)
         return PDF_ANNOT_REDACT;
     case AnnotationType::Stamp:
         return PDF_ANNOT_STAMP;
+    case AnnotationType::Polygon:
+        return PDF_ANNOT_POLYGON;
+    case AnnotationType::PolyLine:
+        return PDF_ANNOT_POLY_LINE;
     default:
         return PDF_ANNOT_SQUARE;
     }
@@ -260,6 +268,41 @@ Annotation describe(fz_context *ctx, pdf_annot *annot, int pageIndex)
         }
     }
 
+    fz_try(ctx) {
+        int count = 0;
+        float components[4] = { 0, 0, 0, 0 };
+        pdf_annot_interior_color(ctx, annot, &count, components);
+        described.interiorColor = colorFromComponents(count, components);
+        if (described.type == AnnotationType::FreeText) {
+            const char *font = nullptr;
+            float size = 0;
+            int daCount = 0;
+            float daComponents[4] = { 0, 0, 0, 0 };
+            pdf_annot_default_appearance(ctx, annot, &font, &size, &daCount, daComponents);
+            if (size > 0)
+                described.fontSize = size;
+        }
+        pdf_obj *parent = pdf_dict_get(ctx, pdf_annot_obj(ctx, annot), PDF_NAME(IRT));
+        if (parent)
+            described.inReplyTo = pdf_to_num(ctx, parent);
+        const int flags = pdf_annot_flags(ctx, annot);
+        described.print = (flags & 4) != 0;  // PDF_ANNOT_IS_PRINT
+        described.hidden = (flags & 2) != 0; // PDF_ANNOT_IS_HIDDEN
+        if (described.type == AnnotationType::Polygon
+            || described.type == AnnotationType::PolyLine) {
+            const int vertices = pdf_annot_vertex_count(ctx, annot);
+            for (int index = 0; index < vertices; ++index) {
+                const fz_point point = pdf_annot_vertex(ctx, annot, index);
+                if (described.strokes.isEmpty())
+                    described.strokes.append(QPolygonF());
+                described.strokes.first().append(QPointF(point.x, point.y));
+            }
+        }
+    }
+    fz_catch(ctx) {
+        // Optional detail; the annotation itself is still usable.
+    }
+
     fz_try(ctx)
         described.borderWidth = pdf_annot_border_width(ctx, annot);
     fz_catch(ctx)
@@ -278,7 +321,7 @@ bool withAnnotation(PdfDocument &document, int pageIndex, int objectNumber, Visi
         return false;
 
     fz_context *ctx = MuContext::forThread();
-    const std::lock_guard<std::mutex> guard(document.parseMutex());
+    const std::lock_guard<std::recursive_mutex> guard(document.parseMutex());
 
     pdf_page *page = nullptr;
     bool found = false;
@@ -316,7 +359,7 @@ QList<Annotation> onPage(const PdfDocument &document, int pageIndex)
         return found;
 
     fz_context *ctx = MuContext::forThread();
-    const std::lock_guard<std::mutex> guard(document.parseMutex());
+    const std::lock_guard<std::recursive_mutex> guard(document.parseMutex());
 
     pdf_page *page = nullptr;
     fz_var(page);
@@ -352,18 +395,25 @@ int add(PdfDocument &document, const AnnotationSpec &spec)
     pdf_document *pdf = document.pdfHandle();
     if (!pdf || spec.pageIndex < 0 || spec.pageIndex >= document.pageCount())
         return 0;
+    // Links and widgets have their own creation paths; silently making a
+    // Square instead (the old toMuType default) corrupts the caller's intent.
+    if (spec.type == AnnotationType::Link || spec.type == AnnotationType::Widget
+        || spec.type == AnnotationType::Other)
+        return 0;
 
     fz_context *ctx = MuContext::forThread();
     int objectNumber = 0;
 
     {
-        const std::lock_guard<std::mutex> guard(document.parseMutex());
+        const std::lock_guard<std::recursive_mutex> guard(document.parseMutex());
         pdf_page *page = nullptr;
+        pdf_annot *annot = nullptr;
         fz_var(page);
+        fz_var(annot);
         fz_var(objectNumber);
         fz_try(ctx) {
             page = pdf_load_page(ctx, pdf, spec.pageIndex);
-            pdf_annot *annot = pdf_create_annot(ctx, page, toMuType(spec.type));
+            annot = pdf_create_annot(ctx, page, toMuType(spec.type));
 
             // FreeText `/C` is the box fill, not the ink. Setting it to the text
             // colour (black, for a replacement) paints a solid bar over the line.
@@ -373,7 +423,13 @@ int add(PdfDocument &document, const AnnotationSpec &spec)
                     pdf_set_annot_color(ctx, annot, count, components);
             }
             if (spec.opacity < 1.0)
-                pdf_set_annot_opacity(ctx, annot, float(spec.opacity));
+                pdf_set_annot_opacity(ctx, annot, float(qBound(0.0, spec.opacity, 1.0)));
+            {
+                int flags = pdf_annot_flags(ctx, annot);
+                flags = spec.print ? (flags | 4) : (flags & ~4);
+                flags = spec.hidden ? (flags | 2) : (flags & ~2);
+                pdf_set_annot_flags(ctx, annot, flags);
+            }
 
             if (isTextMarkup(spec.type) || spec.type == AnnotationType::Redact) {
                 QList<fz_quad> quads;
@@ -395,6 +451,20 @@ int add(PdfDocument &document, const AnnotationSpec &spec)
                     }
                 }
                 pdf_set_annot_border_width(ctx, annot, float(spec.borderWidth));
+            } else if (spec.type == AnnotationType::Polygon
+                       || spec.type == AnnotationType::PolyLine) {
+                QList<fz_point> vertices;
+                vertices.reserve(spec.points.size());
+                for (const QPointF &point : spec.points)
+                    vertices.append(fz_make_point(float(point.x()), float(point.y())));
+                if (vertices.size() >= 2)
+                    pdf_set_annot_vertices(ctx, annot, int(vertices.size()),
+                                           vertices.constData());
+                pdf_set_annot_border_width(ctx, annot,
+                                           float(qBound(0.0, spec.borderWidth, 32.0)));
+                float interior[4] = { 0, 0, 0, 0 };
+                if (const int count = colorComponents(spec.interiorColor, interior))
+                    pdf_set_annot_interior_color(ctx, annot, count, interior);
             } else if (spec.type == AnnotationType::Note) {
                 // Sticky notes are a fixed-size marker wherever they are dropped.
                 const QPointF at = spec.rect.topLeft();
@@ -453,6 +523,14 @@ int add(PdfDocument &document, const AnnotationSpec &spec)
             fz_drop_page(ctx, reinterpret_cast<fz_page *>(page));
         fz_catch(ctx) {
             qCWarning(lcPdf) << "Could not create the annotation:" << MuContext::lastError(ctx);
+            // A half-configured annotation must not stay on the page: the
+            // caller was told creation failed, so undo would never remove it.
+            if (annot && page) {
+                fz_try(ctx)
+                    pdf_delete_annot(ctx, page, annot);
+                fz_catch(ctx) {
+                }
+            }
             return 0;
         }
     }
@@ -475,19 +553,35 @@ bool remove(PdfDocument &document, int pageIndex, int objectNumber)
     bool removed = false;
 
     {
-        const std::lock_guard<std::mutex> guard(document.parseMutex());
+        const std::lock_guard<std::recursive_mutex> guard(document.parseMutex());
         pdf_page *page = nullptr;
         fz_var(page);
         fz_var(removed);
         fz_try(ctx) {
             page = pdf_load_page(ctx, pdf, pageIndex);
+            pdf_annot *target = nullptr;
             for (pdf_annot *annot = pdf_first_annot(ctx, page); annot;
                  annot = pdf_next_annot(ctx, annot)) {
-                if (pdf_to_num(ctx, pdf_annot_obj(ctx, annot)) != objectNumber)
-                    continue;
-                pdf_delete_annot(ctx, page, annot);
-                removed = true;
-                break;
+                if (pdf_to_num(ctx, pdf_annot_obj(ctx, annot)) == objectNumber)
+                    target = annot;
+            }
+            if (target) {
+                // Deleting a widget here orphans its AcroForm field; forms
+                // code owns that. Replies lose their parent pointer instead
+                // of dangling at a deleted object.
+                if (pdf_annot_type(ctx, target) != PDF_ANNOT_WIDGET) {
+                    for (pdf_annot *annot = pdf_first_annot(ctx, page); annot;
+                         annot = pdf_next_annot(ctx, annot)) {
+                        pdf_obj *parent =
+                            pdf_dict_get(ctx, pdf_annot_obj(ctx, annot), PDF_NAME(IRT));
+                        if (parent && pdf_to_num(ctx, parent) == objectNumber) {
+                            pdf_dict_del(ctx, pdf_annot_obj(ctx, annot), PDF_NAME(IRT));
+                            pdf_dict_del(ctx, pdf_annot_obj(ctx, annot), PDF_NAME(RT));
+                        }
+                    }
+                    pdf_delete_annot(ctx, page, target);
+                    removed = true;
+                }
             }
         }
         fz_always(ctx)
@@ -530,12 +624,57 @@ bool update(PdfDocument &document, int pageIndex, int objectNumber, const QColor
     return changed;
 }
 
+namespace {
+
+/// Scales/translates every (x, y) pair in a flat number array from the old
+/// annotation rect to the new one. QuadPoints, Line and Vertices are all
+/// stored that way; InkList is an array of such arrays.
+void transformPairs(fz_context *ctx, pdf_obj *array, const QRectF &from, const QRectF &to)
+{
+    if (!array || !pdf_is_array(ctx, array))
+        return;
+    const int count = pdf_array_len(ctx, array);
+    const qreal scaleX = from.width() > 0 ? to.width() / from.width() : 1.0;
+    const qreal scaleY = from.height() > 0 ? to.height() / from.height() : 1.0;
+    for (int index = 0; index + 1 < count; index += 2) {
+        const qreal x = pdf_to_real(ctx, pdf_array_get(ctx, array, index));
+        const qreal y = pdf_to_real(ctx, pdf_array_get(ctx, array, index + 1));
+        pdf_array_put_drop(ctx, array, index,
+                           pdf_new_real(ctx, float(to.left() + (x - from.left()) * scaleX)));
+        pdf_array_put_drop(ctx, array, index + 1,
+                           pdf_new_real(ctx, float(to.top() + (y - from.top()) * scaleY)));
+    }
+}
+
+} // namespace
+
 bool setRect(PdfDocument &document, int pageIndex, int objectNumber, const QRectF &rect)
 {
+    if (rect.isEmpty() || !rect.isValid())
+        return false;
     document.ensureStructure();
     const bool changed = withAnnotation(
         document, pageIndex, objectNumber, [&](fz_context *ctx, pdf_page *, pdf_annot *annot) {
-            pdf_set_annot_rect(ctx, annot, toFzRect(rect));
+            // Moving only /Rect left ink strokes, markup quads and line
+            // endpoints behind, so the next pdf_update_annot snapped the
+            // annotation back. Transform the stored geometry with it.
+            const QRectF from = toQRectF(pdf_bound_annot(ctx, annot));
+            pdf_obj *object = pdf_annot_obj(ctx, annot);
+            transformPairs(ctx, pdf_dict_get(ctx, object, PDF_NAME(QuadPoints)), from, rect);
+            transformPairs(ctx, pdf_dict_gets(ctx, object, "Line"), from, rect);
+            transformPairs(ctx, pdf_dict_gets(ctx, object, "Vertices"), from, rect);
+            if (pdf_obj *ink = pdf_dict_gets(ctx, object, "InkList")) {
+                const int strokes = pdf_array_len(ctx, ink);
+                for (int stroke = 0; stroke < strokes; ++stroke)
+                    transformPairs(ctx, pdf_array_get(ctx, ink, stroke), from, rect);
+            }
+            // Geometry-driven types derive /Rect from their points and
+            // MuPDF rejects a direct rect write for them (Ink: "no Rect
+            // property"); pdf_update_annot recomputes it from the geometry.
+            const enum pdf_annot_type type = pdf_annot_type(ctx, annot);
+            if (type != PDF_ANNOT_INK && type != PDF_ANNOT_LINE
+                && type != PDF_ANNOT_POLYGON && type != PDF_ANNOT_POLY_LINE)
+                pdf_set_annot_rect(ctx, annot, toFzRect(rect));
             pdf_set_annot_modification_date(ctx, annot, QDateTime::currentSecsSinceEpoch());
         });
 
@@ -581,6 +720,10 @@ QString displayName(AnnotationType type)
         return QCoreApplication::translate("Annotation", "Redaction");
     case AnnotationType::Stamp:
         return QCoreApplication::translate("Annotation", "Stamp");
+    case AnnotationType::Polygon:
+        return QCoreApplication::translate("Annotation", "Polygon");
+    case AnnotationType::PolyLine:
+        return QCoreApplication::translate("Annotation", "Polyline");
     case AnnotationType::Link:
         return QCoreApplication::translate("Annotation", "Link");
     case AnnotationType::Widget:
@@ -589,6 +732,68 @@ QString displayName(AnnotationType type)
         break;
     }
     return QCoreApplication::translate("Annotation", "Annotation");
+}
+
+int removeAll(PdfDocument &document, bool includeLinks)
+{
+    document.ensureStructure();
+    pdf_document *pdf = document.pdfHandle();
+    if (!pdf)
+        return 0;
+
+    fz_context *ctx = MuContext::forThread();
+    int removed = 0;
+    {
+        const std::lock_guard<std::recursive_mutex> guard(document.parseMutex());
+        fz_var(removed);
+        for (int index = 0; index < document.pageCount(); ++index) {
+            pdf_page *page = nullptr;
+            fz_var(page);
+            fz_try(ctx) {
+                page = pdf_load_page(ctx, pdf, index);
+                // Collect first: deleting while walking the list is unsafe.
+                QList<pdf_annot *> targets;
+                for (pdf_annot *annot = pdf_first_annot(ctx, page); annot;
+                     annot = pdf_next_annot(ctx, annot)) {
+                    const enum pdf_annot_type type = pdf_annot_type(ctx, annot);
+                    if (type == PDF_ANNOT_WIDGET)
+                        continue;
+                    if (type == PDF_ANNOT_LINK && !includeLinks)
+                        continue;
+                    targets.append(annot);
+                }
+                for (pdf_annot *annot : targets) {
+                    pdf_delete_annot(ctx, page, annot);
+                    ++removed;
+                }
+                if (includeLinks) {
+                    // Link annotations deleted above can leave the page's
+                    // link list stale; delete through the link API too.
+                    for (;;) {
+                        fz_link *first =
+                            fz_load_links(ctx, reinterpret_cast<fz_page *>(page));
+                        if (!first)
+                            break;
+                        fz_try(ctx)
+                            pdf_delete_link(ctx, page, first);
+                        fz_always(ctx)
+                            fz_drop_link(ctx, first);
+                        fz_catch(ctx)
+                            fz_rethrow(ctx);
+                    }
+                }
+            }
+            fz_always(ctx)
+                fz_drop_page(ctx, reinterpret_cast<fz_page *>(page));
+            fz_catch(ctx) {
+                qCWarning(lcPdf) << "Could not clear annotations on page" << index + 1 << ":"
+                                 << MuContext::lastError(ctx);
+            }
+        }
+    }
+    if (removed > 0)
+        document.discardPageCaches(-1);
+    return removed;
 }
 
 } // namespace sweet::core::annotations

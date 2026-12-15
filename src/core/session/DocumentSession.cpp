@@ -9,13 +9,16 @@
 
 #include <QFileInfo>
 
+#include <cmath>
+
 namespace sweet::core {
 
 void DocumentCommand::notifyPageChanged(int pageIndex)
 {
     if (!m_session)
         return;
-    m_session->setModified(true);
+    // The undo stack owns the modified flag; marking it here as well made
+    // undo-to-clean leave the document looking unsaved (or vice versa).
     m_session->invalidatePage(pageIndex);
 }
 
@@ -24,8 +27,21 @@ DocumentSession::DocumentSession(QObject *parent)
     , m_renderQueue(new RenderQueue(this))
     , m_undoStack(new QUndoStack(this))
 {
+    // Bounded history: structural steps hold whole-document snapshots, so an
+    // unbounded stack is an unbounded memory claim on a long session.
+    m_undoStack->setUndoLimit(100);
     connect(m_undoStack, &QUndoStack::cleanChanged, this,
-            [this](bool clean) { setModified(!clean); });
+            [this](bool) { refreshModified(); });
+}
+
+void DocumentSession::refreshModified()
+{
+    publishStructureNotice();
+    const bool modified = !m_undoStack->isClean() || m_dirtyOutsideStack;
+    if (modified == m_modified)
+        return;
+    m_modified = modified;
+    Q_EMIT modifiedChanged(m_modified);
 }
 
 DocumentSession::~DocumentSession() = default;
@@ -47,7 +63,9 @@ bool DocumentSession::load(const QString &path, const QString &password, QString
 
     m_currentPage = 0;
     m_rotation = 0;
+    m_loadPassword = password;
     adoptDocument(std::move(document), path, true);
+    publishStructureNotice();
 
     qCInfo(lcPdf) << "Opened" << path << "with" << m_document->pageCount() << "pages";
     return true;
@@ -55,9 +73,12 @@ bool DocumentSession::load(const QString &path, const QString &password, QString
 
 void DocumentSession::takeDocument(std::shared_ptr<PdfDocument> document, const QString &path)
 {
+    m_loadPassword.clear();
     adoptDocument(std::move(document), path, true);
-    if (path.isEmpty())
-        setModified(true);
+    if (path.isEmpty()) {
+        m_dirtyOutsideStack = true;
+        refreshModified();
+    }
 }
 
 bool DocumentSession::convertToGrayscale(QString *errorMessage)
@@ -73,27 +94,33 @@ bool DocumentSession::convertToGrayscale(QString *errorMessage)
 }
 
 void DocumentSession::adoptDocument(std::shared_ptr<PdfDocument> document, const QString &path,
-                                    bool resetHistory)
+                                    bool resetHistory, bool preserveViewState)
 {
     m_document = std::move(document);
     m_filePath = path;
-    m_selectedAnnotation = 0;
-    m_selectedAnnotationPage = -1;
-    m_structureNotified = false;
+    if (!preserveViewState) {
+        m_selectedAnnotation = 0;
+        m_selectedAnnotationPage = -1;
+        m_structureNotified = false;
+    }
 
     if (resetHistory) {
         m_undoStack->clear();
-        m_modified = false;
+        m_dirtyOutsideStack = false;
+        ++m_mergeGeneration;
     }
 
     m_currentPage = qBound(0, m_currentPage, qMax(0, pageCount() - 1));
+    if (m_selectedAnnotationPage >= pageCount())
+        setSelectedAnnotation(-1, 0);
     m_renderQueue->setDocument(m_document);
 
     Q_EMIT documentChanged();
     Q_EMIT currentPageChanged(m_currentPage);
     Q_EMIT annotationsChanged(-1);
-    if (resetHistory)
-        Q_EMIT modifiedChanged(m_modified);
+    Q_EMIT formsChanged(-1);
+    Q_EMIT outlineChanged();
+    refreshModified();
 }
 
 // --- Saving ----------------------------------------------------------------
@@ -144,8 +171,10 @@ bool DocumentSession::saveAs(const QString &path, const SaveOptions &options, bo
         // The saved file is now the document's identity, and the history so far is
         // the history of a file that matches what is on disk.
         m_filePath = path;
+        m_dirtyOutsideStack = false;
+        ++m_mergeGeneration; // Edits after a save never merge across it.
         m_undoStack->setClean();
-        setModified(false);
+        refreshModified();
     }
 
     publishStructureNotice();
@@ -157,7 +186,9 @@ bool DocumentSession::saveAs(const QString &path, const SaveOptions &options, bo
 
 bool DocumentSession::addAnnotation(const AnnotationSpec &spec, const QString &commandText)
 {
-    if (!m_document || !m_document->isPdf())
+    if (!m_document || !m_document->isPdf() || spec.pageIndex < 0
+        || spec.pageIndex >= pageCount() || spec.type == AnnotationType::Link
+        || spec.type == AnnotationType::Widget || spec.type == AnnotationType::Other)
         return false;
 
     const QString text = commandText.isEmpty()
@@ -170,6 +201,11 @@ bool DocumentSession::addAnnotation(const AnnotationSpec &spec, const QString &c
 bool DocumentSession::removeAnnotation(const Annotation &annotation)
 {
     if (!m_document || !m_document->isPdf() || annotation.objectNumber == 0)
+        return false;
+    bool exists = false;
+    for (const Annotation &candidate : annotationsOnPage(annotation.pageIndex))
+        exists = exists || candidate.objectNumber == annotation.objectNumber;
+    if (!exists)
         return false;
 
     m_undoStack->push(new RemoveAnnotationCommand(this, annotation));
@@ -188,7 +224,7 @@ bool DocumentSession::modifyAnnotation(const Annotation &before, const QColor &c
 
     m_undoStack->push(new ModifyAnnotationCommand(
         this, before, color, opacity, contents,
-        tr("Edit %1").arg(annotations::displayName(before.type).toLower())));
+        tr("Edit %1").arg(annotations::displayName(before.type).toLower()), m_mergeGeneration));
     return true;
 }
 
@@ -217,7 +253,8 @@ bool DocumentSession::setDocumentInfo(const DocumentInfo &info, QString *errorMe
     }
 
     try {
-        m_undoStack->push(new SetInfoCommand(this, current, info, tr("Edit description")));
+        m_undoStack->push(
+            new SetInfoCommand(this, current, info, tr("Edit description"), m_mergeGeneration));
     } catch (const MuError &failure) {
         if (errorMessage)
             *errorMessage = failure.details();
@@ -246,6 +283,8 @@ void DocumentSession::setMarkupColor(const QColor &color)
 
 void DocumentSession::setMarkupOpacity(qreal opacity)
 {
+    if (!std::isfinite(opacity))
+        return;
     const qreal clamped = qBound(0.05, opacity, 1.0);
     if (qFuzzyCompare(clamped, m_markupOpacity))
         return;
@@ -255,6 +294,8 @@ void DocumentSession::setMarkupOpacity(qreal opacity)
 
 void DocumentSession::setMarkupBorderWidth(qreal width)
 {
+    if (!std::isfinite(width))
+        return;
     const qreal clamped = qBound(0.5, width, 12.0);
     if (qFuzzyCompare(clamped, m_markupBorderWidth))
         return;
@@ -272,6 +313,8 @@ void DocumentSession::setMarkupFill(const QColor &color)
 
 void DocumentSession::setMarkupFontSize(qreal points)
 {
+    if (!std::isfinite(points))
+        return;
     const qreal clamped = qBound(6.0, points, 72.0);
     if (qFuzzyCompare(clamped, m_markupFontSize))
         return;
@@ -326,7 +369,6 @@ int DocumentSession::createAnnotation(const AnnotationSpec &spec)
 
     const int objectNumber = annotations::add(*m_document, spec);
     if (objectNumber != 0) {
-        setModified(true);
         invalidatePage(spec.pageIndex);
         Q_EMIT annotationsChanged(spec.pageIndex);
     }
@@ -342,7 +384,6 @@ bool DocumentSession::deleteAnnotation(int pageIndex, int objectNumber)
     if (removed) {
         if (m_selectedAnnotation == objectNumber)
             setSelectedAnnotation(-1, 0);
-        setModified(true);
         invalidatePage(pageIndex);
         Q_EMIT annotationsChanged(pageIndex);
     }
@@ -358,7 +399,6 @@ bool DocumentSession::changeAnnotation(int pageIndex, int objectNumber, const QC
     const bool changed =
         annotations::update(*m_document, pageIndex, objectNumber, color, opacity, contents);
     if (changed) {
-        setModified(true);
         invalidatePage(pageIndex);
         Q_EMIT annotationsChanged(pageIndex);
     }
@@ -370,7 +410,6 @@ bool DocumentSession::applyDocumentInfo(const DocumentInfo &info)
     if (!m_document || !m_document->isPdf())
         return false;
     m_document->setInfo(info);
-    setModified(true);
     Q_EMIT documentChanged();
     return true;
 }
@@ -381,7 +420,6 @@ bool DocumentSession::applyAnnotationRect(int pageIndex, int objectNumber, const
         return false;
     const bool changed = annotations::setRect(*m_document, pageIndex, objectNumber, rect);
     if (changed) {
-        setModified(true);
         invalidatePage(pageIndex);
         Q_EMIT annotationsChanged(pageIndex);
     }
@@ -439,7 +477,11 @@ bool DocumentSession::addLink(int pageIndex, const QRectF &rect, const QString &
     QString error;
     return applyStructuralEdit(
         tr("Add link"),
-        [&](PdfDocument &document) { content::addLink(document, pageIndex, rect, uri); }, &error);
+        [&](PdfDocument &document) {
+            if (!content::addLink(document, pageIndex, rect, uri))
+                throw MuError(tr("That link could not be added."));
+        },
+        &error);
 }
 
 bool DocumentSession::removeLinkAt(int pageIndex, const QPointF &at)
@@ -450,7 +492,11 @@ bool DocumentSession::removeLinkAt(int pageIndex, const QPointF &at)
     QString error;
     return applyStructuralEdit(
         tr("Remove link"),
-        [&](PdfDocument &document) { content::removeLinkAt(document, pageIndex, at); }, &error);
+        [&](PdfDocument &document) {
+            if (!content::removeLinkAt(document, pageIndex, at))
+                throw MuError(tr("There is no link there."));
+        },
+        &error);
 }
 
 bool DocumentSession::addFormField(int pageIndex, forms::NewFieldKind kind, const QString &name,
@@ -463,7 +509,8 @@ bool DocumentSession::addFormField(int pageIndex, forms::NewFieldKind kind, cons
     const bool added = applyStructuralEdit(
         tr("Add form field"),
         [&](PdfDocument &document) {
-            forms::createField(document, pageIndex, kind, name, rect, choices);
+            if (!forms::createField(document, pageIndex, kind, name, rect, choices))
+                throw MuError(tr("That form field could not be added."));
         },
         &error);
     if (added)
@@ -493,18 +540,20 @@ bool DocumentSession::setFormValue(int pageIndex, int objectNumber, const QStrin
     // The old value is read back from the document so undo restores exactly what
     // was there, including a value the panel never showed.
     QString previous;
+    bool exists = false;
     const QList<FormField> fields = forms::onPage(*m_document, pageIndex);
     for (const FormField &field : fields) {
         if (field.objectNumber == objectNumber) {
             previous = field.value;
+            exists = true;
             break;
         }
     }
-    if (previous == value)
+    if (!exists || previous == value)
         return false;
 
     m_undoStack->push(new SetFormValueCommand(this, pageIndex, objectNumber, previous, value,
-                                             tr("Fill in form field")));
+                                             tr("Fill in form field"), m_mergeGeneration));
     return true;
 }
 
@@ -515,7 +564,6 @@ bool DocumentSession::writeFormValue(int pageIndex, int objectNumber, const QStr
 
     const bool written = forms::setValue(*m_document, pageIndex, objectNumber, value);
     if (written) {
-        setModified(true);
         invalidatePage(pageIndex);
         Q_EMIT formsChanged(pageIndex);
     }
@@ -534,51 +582,76 @@ bool DocumentSession::applyStructuralEdit(const QString &commandText,
         return false;
     }
 
+    // Reproducible snapshots: a no-op edit then serialises to the same
+    // bytes and can be recognised instead of pushing a phantom undo step.
+    SaveOptions snapshot;
+    snapshot.reproducible = true;
+
     QByteArray before;
     QByteArray after;
     try {
-        before = m_document->toBytes();
+        before = m_document->toBytes(snapshot);
         edit(*m_document);
-        after = m_document->toBytes();
-    } catch (const MuError &failure) {
-        if (errorMessage)
-            *errorMessage = failure.details();
-        // The in-place edit may have half-applied, so go back to known-good bytes.
-        if (!before.isEmpty())
-            restoreDocumentBytes(before);
-        return false;
+        after = m_document->toBytes(snapshot);
     } catch (const std::exception &failure) {
-        if (errorMessage)
-            *errorMessage = QString::fromUtf8(failure.what());
-        if (!before.isEmpty())
-            restoreDocumentBytes(before);
+        if (errorMessage) {
+            const auto *muFailure = dynamic_cast<const MuError *>(&failure);
+            *errorMessage = muFailure ? muFailure->details()
+                                      : QString::fromUtf8(failure.what());
+        }
+        // The in-place edit may have half-applied, so go back to known-good
+        // bytes. A successful rollback is not a modification.
+        if (!before.isEmpty() && !restoreDocumentBytes(before)) {
+            m_dirtyOutsideStack = true;
+            refreshModified();
+            if (errorMessage)
+                *errorMessage += tr(" The document could not be restored; save a copy now.");
+        }
         return false;
     }
 
-    // Re-open even though the edit succeeded: cached pages and queued renders
-    // still refer to the page tree as it was.
-    restoreDocumentBytes(after);
+    if (before == after)
+        return false; // Nothing changed: no undo step, no modified flag.
+
+    if (!restoreDocumentBytes(after)) {
+        if (restoreDocumentBytes(before)) {
+            if (errorMessage)
+                *errorMessage = tr("The edit could not be applied and was rolled back.");
+        } else {
+            m_dirtyOutsideStack = true;
+            refreshModified();
+            if (errorMessage)
+                *errorMessage = tr("The edit failed and the document could not be restored; "
+                                   "save a copy now.");
+        }
+        return false;
+    }
+
     m_undoStack->push(new StructuralEditCommand(this, std::move(before), std::move(after),
                                                 commandText));
-    setModified(true);
+    refreshModified();
     return true;
 }
 
-void DocumentSession::restoreDocumentBytes(const QByteArray &bytes)
+bool DocumentSession::restoreDocumentBytes(const QByteArray &bytes)
 {
     if (bytes.isEmpty())
-        return;
+        return false;
 
     try {
-        auto reopened = PdfDocument::openFromBytes(bytes, m_filePath);
-        adoptDocument(std::move(reopened), m_filePath, false);
+        // Snapshots of an encrypted document are encrypted too; without the
+        // password the re-open used to fail silently and leave the session
+        // pointing at the pre-undo document while the stack moved on.
+        auto reopened = PdfDocument::openFromBytes(bytes, m_filePath, m_loadPassword);
+        adoptDocument(std::move(reopened), m_filePath, false, true);
     } catch (const std::exception &failure) {
         qCWarning(lcPdf) << "Could not re-open the document after an edit:" << failure.what();
-        return;
+        return false;
     }
 
-    setModified(true);
     invalidatePage(-1);
+    refreshModified();
+    return true;
 }
 
 QString DocumentSession::filePath() const
@@ -609,6 +682,8 @@ void DocumentSession::setCurrentPage(int pageIndex)
 
 void DocumentSession::setZoom(qreal zoom)
 {
+    if (!std::isfinite(zoom))
+        return;
     const qreal clamped = qBound(minZoom, zoom, maxZoom);
     if (qFuzzyCompare(clamped, m_zoom))
         return;
@@ -678,66 +753,108 @@ void DocumentSession::publishStructureNotice()
 
 void DocumentSession::setModified(bool modified)
 {
-    publishStructureNotice();
-    if (modified == m_modified)
-        return;
-    m_modified = modified;
-    Q_EMIT modifiedChanged(m_modified);
+    // Kept for callers outside the undo system. It can only add or clear
+    // dirtiness the stack does not know about; it cannot declare a document
+    // with unsaved undo steps clean.
+    m_dirtyOutsideStack = modified;
+    refreshModified();
 }
 
 bool DocumentSession::setLayerEnabled(int index, bool enabled)
 {
-    if (!m_document || !m_document->setLayerEnabled(index, enabled))
+    if (!m_document || !m_document->isPdf())
         return false;
-    setModified(true);
-    invalidatePage(-1);
-    return true;
+    const bool changed = applyStructuralEdit(
+        tr("Toggle layer"),
+        [=](PdfDocument &document) {
+            if (!document.setLayerEnabled(index, enabled))
+                throw MuError(tr("That layer cannot be changed."));
+        },
+        nullptr);
+    if (changed)
+        invalidatePage(-1);
+    return changed;
 }
 
 bool DocumentSession::selectLayerConfig(int index)
 {
-    if (!m_document || !m_document->selectLayerConfig(index))
+    if (!m_document || !m_document->isPdf())
         return false;
-    setModified(true);
-    invalidatePage(-1);
-    return true;
+    const bool changed = applyStructuralEdit(
+        tr("Layer configuration"),
+        [=](PdfDocument &document) {
+            if (!document.selectLayerConfig(index))
+                throw MuError(tr("That layer configuration cannot be applied."));
+        },
+        nullptr);
+    if (changed)
+        invalidatePage(-1);
+    return changed;
 }
 
 bool DocumentSession::addBookmark(const QString &title, int pageIndex)
 {
-    if (!m_document || !m_document->addBookmark(title, pageIndex))
+    if (!m_document || !m_document->isPdf())
         return false;
-    setModified(true);
-    Q_EMIT outlineChanged();
-    return true;
+    const bool changed = applyStructuralEdit(
+        tr("Add bookmark"),
+        [=](PdfDocument &document) {
+            if (!document.addBookmark(title, pageIndex))
+                throw MuError(tr("That bookmark could not be added."));
+        },
+        nullptr);
+    if (changed)
+        Q_EMIT outlineChanged();
+    return changed;
 }
 
 bool DocumentSession::addChildBookmark(const QList<int> &parentPath, const QString &title,
                                        int pageIndex)
 {
-    if (!m_document || !m_document->addChildBookmark(parentPath, title, pageIndex))
+    if (!m_document || !m_document->isPdf())
         return false;
-    setModified(true);
-    Q_EMIT outlineChanged();
-    return true;
+    const bool changed = applyStructuralEdit(
+        tr("Add bookmark"),
+        [=](PdfDocument &document) {
+            if (!document.addChildBookmark(parentPath, title, pageIndex))
+                throw MuError(tr("That bookmark could not be added."));
+        },
+        nullptr);
+    if (changed)
+        Q_EMIT outlineChanged();
+    return changed;
 }
 
 bool DocumentSession::renameBookmark(const QList<int> &path, const QString &title)
 {
-    if (!m_document || !m_document->renameBookmark(path, title))
+    if (!m_document || !m_document->isPdf())
         return false;
-    setModified(true);
-    Q_EMIT outlineChanged();
-    return true;
+    const bool changed = applyStructuralEdit(
+        tr("Rename bookmark"),
+        [=](PdfDocument &document) {
+            if (!document.renameBookmark(path, title))
+                throw MuError(tr("That bookmark could not be renamed."));
+        },
+        nullptr);
+    if (changed)
+        Q_EMIT outlineChanged();
+    return changed;
 }
 
 bool DocumentSession::removeBookmark(const QList<int> &path)
 {
-    if (!m_document || !m_document->removeBookmark(path))
+    if (!m_document || !m_document->isPdf())
         return false;
-    setModified(true);
-    Q_EMIT outlineChanged();
-    return true;
+    const bool changed = applyStructuralEdit(
+        tr("Remove bookmark"),
+        [=](PdfDocument &document) {
+            if (!document.removeBookmark(path))
+                throw MuError(tr("That bookmark could not be removed."));
+        },
+        nullptr);
+    if (changed)
+        Q_EMIT outlineChanged();
+    return changed;
 }
 
 bool DocumentSession::moveBookmark(const QList<int> &path, int delta)
@@ -768,6 +885,47 @@ bool DocumentSession::addEmbeddedFile(const QString &name, const QByteArray &dat
                 throw MuError(tr("Could not attach %1.").arg(name));
         },
         nullptr);
+}
+
+bool DocumentSession::removeEmbeddedFile(const QString &name)
+{
+    if (!m_document || !m_document->isPdf())
+        return false;
+    return applyStructuralEdit(
+        tr("Remove attachment"),
+        [=](PdfDocument &document) {
+            if (!document.removeEmbeddedFile(name))
+                throw MuError(tr("There is no attachment called %1.").arg(name));
+        },
+        nullptr);
+}
+
+int DocumentSession::removeAllAnnotations(bool includeLinks)
+{
+    if (!m_document || !m_document->isPdf())
+        return 0;
+    int removed = 0;
+    const bool changed = applyStructuralEdit(
+        tr("Remove all annotations"),
+        [&](PdfDocument &document) {
+            removed = annotations::removeAll(document, includeLinks);
+            if (includeLinks)
+                removed += content::removeAllLinks(document);
+            if (removed == 0)
+                throw MuError(tr("There are no annotations to remove."));
+        },
+        nullptr);
+    if (changed)
+        Q_EMIT annotationsChanged(-1);
+    return changed ? removed : 0;
+}
+
+bool DocumentSession::reversePages()
+{
+    if (!m_document || !m_document->isPdf() || pageCount() < 2)
+        return false;
+    return applyStructuralEdit(tr("Reverse pages"),
+                               [](PdfDocument &document) { document.reversePages(); }, nullptr);
 }
 
 bool DocumentSession::setPageLabels(int fromPage, PdfDocument::PageLabelStyle style,
@@ -806,10 +964,13 @@ void DocumentSession::invalidatePage(int pageIndex)
     if (m_document)
         m_document->discardPageCaches(pageIndex);
 
-    if (pageIndex < 0)
+    if (pageIndex < 0) {
+        m_renderQueue->invalidateContent();
         m_renderQueue->cache().clear();
-    else
+    } else {
+        m_renderQueue->invalidatePage(pageIndex);
         m_renderQueue->cache().invalidatePage(pageIndex);
+    }
     Q_EMIT pageInvalidated(pageIndex);
 }
 

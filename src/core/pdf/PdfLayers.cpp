@@ -49,7 +49,7 @@ QList<OptionalLayer> PdfDocument::layers() const
         return {};
 
     fz_context *ctx = MuContext::forThread();
-    const std::lock_guard<std::mutex> guard(m_parseMutex);
+    const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
 
     QList<OptionalLayer> layers;
     int count = 0;
@@ -76,7 +76,7 @@ QList<LayerConfig> PdfDocument::layerConfigs() const
         return {};
 
     fz_context *ctx = MuContext::forThread();
-    const std::lock_guard<std::mutex> guard(m_parseMutex);
+    const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
 
     int count = 0;
     fz_var(count);
@@ -103,7 +103,7 @@ bool PdfDocument::selectLayerConfig(int index)
     fz_context *ctx = MuContext::forThread();
     bool applied = false;
     {
-        const std::lock_guard<std::mutex> guard(m_parseMutex);
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
         int count = 0;
         fz_var(count);
         fz_var(applied);
@@ -137,14 +137,14 @@ bool PdfDocument::setLayerEnabled(int index, bool enabled)
     fz_context *ctx = MuContext::forThread();
     bool applied = false;
     {
-        const std::lock_guard<std::mutex> guard(m_parseMutex);
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
         int count = 0;
         fz_var(count);
         fz_var(applied);
         fz_try(ctx)
         {
             count = pdf_count_layers(ctx, m_pdf);
-            if (index < count) {
+            if (index < count && (pdf_layer_is_enabled(ctx, m_pdf, index) != 0) != enabled) {
                 pdf_enable_layer(ctx, m_pdf, index, enabled ? 1 : 0);
                 applied = true;
             }

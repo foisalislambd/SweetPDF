@@ -50,7 +50,7 @@ class ModifyAnnotationCommand : public QUndoCommand
 public:
     ModifyAnnotationCommand(DocumentSession *session, const Annotation &before,
                             const QColor &color, qreal opacity, const QString &contents,
-                            const QString &text);
+                            const QString &text, int mergeGeneration = 0);
 
     void redo() override;
     void undo() override;
@@ -70,6 +70,7 @@ private:
     qreal m_newOpacity = 1.0;
     QString m_oldContents;
     QString m_newContents;
+    int m_mergeGeneration = 0; ///< Save-point barrier: never merge across a save.
 };
 
 class MoveAnnotationCommand : public QUndoCommand
@@ -94,7 +95,7 @@ class SetInfoCommand : public QUndoCommand
 {
 public:
     SetInfoCommand(DocumentSession *session, DocumentInfo before, DocumentInfo after,
-                   const QString &text);
+                   const QString &text, int mergeGeneration = 0);
 
     void redo() override;
     void undo() override;
@@ -106,6 +107,7 @@ private:
     DocumentSession *m_session = nullptr;
     DocumentInfo m_before;
     DocumentInfo m_after;
+    int m_mergeGeneration = 0;
 };
 
 /// Types a value into a form field. Filling in a form is an edit like any other,
@@ -115,7 +117,8 @@ class SetFormValueCommand : public QUndoCommand
 {
 public:
     SetFormValueCommand(DocumentSession *session, int pageIndex, int objectNumber,
-                        QString oldValue, QString newValue, const QString &text);
+                        QString oldValue, QString newValue, const QString &text,
+                        int mergeGeneration = 0);
 
     void redo() override;
     void undo() override;
@@ -129,6 +132,7 @@ private:
     int m_objectNumber = 0;
     QString m_oldValue;
     QString m_newValue;
+    int m_mergeGeneration = 0;
 };
 
 /// Anything that changes the page tree: pages inserted, deleted, reordered,

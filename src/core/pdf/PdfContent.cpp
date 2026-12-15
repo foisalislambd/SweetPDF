@@ -6,6 +6,7 @@
 #include "core/util/Logging.h"
 
 #include <QDateTime>
+#include <QRegularExpression>
 
 #include <mupdf/pdf.h>
 
@@ -49,6 +50,45 @@ fz_image *toFzImage(fz_context *ctx, const QImage &source)
     return image;
 }
 
+/// Links are followed by whatever opens the file next, so a document this
+/// app writes must not carry script or local-file actions. Internal
+/// destinations (starting with '#') and ordinary web/mail schemes pass.
+bool acceptableUri(const QString &uri, QByteArray &encoded)
+{
+    const QString trimmed = uri.trimmed();
+    if (trimmed.isEmpty())
+        return false;
+    if (trimmed.startsWith(QLatin1Char('#'))) {
+        encoded = trimmed.toUtf8();
+        return true;
+    }
+    static const QRegularExpression schemePattern(
+        QStringLiteral("^([A-Za-z][A-Za-z0-9+.-]*):"));
+    const QRegularExpressionMatch match = schemePattern.match(trimmed);
+    if (match.hasMatch()) {
+        const QString scheme = match.captured(1).toLower();
+        static const QStringList allowed = { QStringLiteral("http"), QStringLiteral("https"),
+                                             QStringLiteral("mailto"), QStringLiteral("tel"),
+                                             QStringLiteral("ftp") };
+        if (!allowed.contains(scheme))
+            return false;
+    }
+    // Percent-encode anything a URI cannot carry raw (spaces, non-ASCII,
+    // delimiters) instead of writing it verbatim into the action.
+    const QByteArray utf8 = trimmed.toUtf8();
+    encoded.clear();
+    for (const unsigned char byte : utf8) {
+        const bool raw = byte > 0x20 && byte < 0x7f && byte != '<' && byte != '>'
+            && byte != '"' && byte != '{' && byte != '}' && byte != '|' && byte != '\\'
+            && byte != '^' && byte != '`';
+        if (raw)
+            encoded.append(char(byte));
+        else
+            encoded.append('%').append(QByteArray::number(byte, 16).rightJustified(2, '0').toUpper());
+    }
+    return true;
+}
+
 } // namespace
 
 QRectF fitToAspect(const QSizeF &imageSize, const QRectF &rect)
@@ -64,8 +104,9 @@ int addImage(PdfDocument &document, int pageIndex, const QImage &image, const QR
 {
     document.ensureStructure();
     pdf_document *pdf = document.pdfHandle();
-    if (!pdf || image.isNull() || rect.isEmpty() || pageIndex < 0
-        || pageIndex >= document.pageCount()) {
+    if (!pdf || image.isNull() || rect.isEmpty() || !rect.isValid() || pageIndex < 0
+        || pageIndex >= document.pageCount()
+        || qint64(image.width()) * image.height() > 100'000'000) {
         return 0;
     }
 
@@ -73,16 +114,20 @@ int addImage(PdfDocument &document, int pageIndex, const QImage &image, const QR
     int objectNumber = 0;
 
     {
-        const std::lock_guard<std::mutex> guard(document.parseMutex());
+        const std::lock_guard<std::recursive_mutex> guard(document.parseMutex());
         pdf_page *page = nullptr;
+        pdf_annot *annot = nullptr;
         fz_image *stamp = nullptr;
         fz_var(page);
+        fz_var(annot);
         fz_var(stamp);
         fz_var(objectNumber);
         fz_try(ctx) {
             stamp = toFzImage(ctx, image);
+            if (!stamp)
+                fz_throw(ctx, FZ_ERROR_GENERIC, "could not convert the image");
             page = pdf_load_page(ctx, pdf, pageIndex);
-            pdf_annot *annot = pdf_create_annot(ctx, page, PDF_ANNOT_STAMP);
+            annot = pdf_create_annot(ctx, page, PDF_ANNOT_STAMP);
             pdf_set_annot_rect(ctx, annot, toFzRect(rect));
             pdf_set_annot_stamp_image(ctx, annot, stamp);
 
@@ -98,6 +143,12 @@ int addImage(PdfDocument &document, int pageIndex, const QImage &image, const QR
         }
         fz_catch(ctx) {
             qCWarning(lcPdf) << "Could not place the image:" << MuContext::lastError(ctx);
+            if (annot && page) {
+                fz_try(ctx)
+                    pdf_delete_annot(ctx, page, annot);
+                fz_catch(ctx) {
+                }
+            }
             return 0;
         }
     }
@@ -118,11 +169,13 @@ bool addLink(PdfDocument &document, int pageIndex, const QRectF &rect, const QSt
         return false;
     }
 
+    QByteArray target;
+    if (!acceptableUri(uri, target))
+        return false;
     fz_context *ctx = MuContext::forThread();
-    const QByteArray target = uri.toUtf8();
 
     {
-        const std::lock_guard<std::mutex> guard(document.parseMutex());
+        const std::lock_guard<std::recursive_mutex> guard(document.parseMutex());
         pdf_page *page = nullptr;
         fz_link *link = nullptr;
         fz_var(page);
@@ -153,7 +206,7 @@ QList<Link> linksOnPage(const PdfDocument &document, int pageIndex)
         return links;
 
     fz_context *ctx = MuContext::forThread();
-    const std::lock_guard<std::mutex> guard(document.parseMutex());
+    const std::lock_guard<std::recursive_mutex> guard(document.parseMutex());
 
     fz_page *page = nullptr;
     fz_link *first = nullptr;
@@ -189,7 +242,7 @@ bool removeLinkAt(PdfDocument &document, int pageIndex, const QPointF &at)
     bool removed = false;
 
     {
-        const std::lock_guard<std::mutex> guard(document.parseMutex());
+        const std::lock_guard<std::recursive_mutex> guard(document.parseMutex());
         pdf_page *page = nullptr;
         fz_link *first = nullptr;
         fz_var(page);
@@ -229,7 +282,7 @@ QString internalUri(const PdfDocument &document, int pageIndex)
         return {};
 
     fz_context *ctx = MuContext::forThread();
-    const std::lock_guard<std::mutex> guard(document.parseMutex());
+    const std::lock_guard<std::recursive_mutex> guard(document.parseMutex());
 
     char *uri = nullptr;
     fz_var(uri);
@@ -249,11 +302,17 @@ QString internalUri(const PdfDocument &document, int pageIndex)
 
 int pageForUri(const PdfDocument &document, const QString &uri)
 {
-    if (uri.isEmpty() || uri.contains(QStringLiteral("://")))
+    if (uri.isEmpty())
+        return -1;
+    // Anything with a scheme leads outside; only MuPDF's internal
+    // destinations (no scheme, or a bare fragment) resolve to a page.
+    static const QRegularExpression schemePattern(
+        QStringLiteral("^[A-Za-z][A-Za-z0-9+.-]*:"));
+    if (schemePattern.match(uri).hasMatch())
         return -1;
 
     fz_context *ctx = MuContext::forThread();
-    const std::lock_guard<std::mutex> guard(document.parseMutex());
+    const std::lock_guard<std::recursive_mutex> guard(document.parseMutex());
     const QByteArray target = uri.toUtf8();
 
     int pageIndex = -1;
@@ -266,6 +325,54 @@ int pageForUri(const PdfDocument &document, const QString &uri)
         return -1;
 
     return pageIndex >= 0 && pageIndex < document.pageCount() ? pageIndex : -1;
+}
+
+int removeAllLinks(PdfDocument &document)
+{
+    document.ensureStructure();
+    pdf_document *pdf = document.pdfHandle();
+    if (!pdf)
+        return 0;
+
+    fz_context *ctx = MuContext::forThread();
+    int removed = 0;
+    {
+        const std::lock_guard<std::recursive_mutex> guard(document.parseMutex());
+        fz_var(removed);
+        for (int index = 0; index < document.pageCount(); ++index) {
+            pdf_page *page = nullptr;
+            fz_var(page);
+            fz_try(ctx) {
+                page = pdf_load_page(ctx, pdf, index);
+                // Delete one, reload the list: the list nodes belong to the
+                // page and are invalidated by each deletion.
+                for (;;) {
+                    fz_link *first = fz_load_links(ctx, reinterpret_cast<fz_page *>(page));
+                    if (!first)
+                        break;
+                    const bool had = first != nullptr;
+                    fz_try(ctx)
+                        pdf_delete_link(ctx, page, first);
+                    fz_always(ctx)
+                        fz_drop_link(ctx, first);
+                    fz_catch(ctx)
+                        fz_rethrow(ctx);
+                    if (!had)
+                        break;
+                    ++removed;
+                }
+            }
+            fz_always(ctx)
+                fz_drop_page(ctx, reinterpret_cast<fz_page *>(page));
+            fz_catch(ctx) {
+                qCWarning(lcPdf) << "Could not clear links on page" << index + 1 << ":"
+                                 << MuContext::lastError(ctx);
+            }
+        }
+    }
+    if (removed > 0)
+        document.discardPageCaches(-1);
+    return removed;
 }
 
 } // namespace sweet::core::content

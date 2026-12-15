@@ -2,18 +2,26 @@
 
 #include <QMutexLocker>
 
+#include <climits>
+
 namespace sweet::core {
 namespace {
 
 int costKilobytes(const QImage &image)
 {
-    return qMax(1, static_cast<int>(image.sizeInBytes() / 1024));
+    return int(qBound<qsizetype>(qsizetype(1), image.sizeInBytes() / 1024,
+                                 qsizetype(INT_MAX)));
+}
+
+int budgetKilobytes(int megabytes)
+{
+    return qBound(16, megabytes, 4096) * 1024;
 }
 
 } // namespace
 
 PageCache::PageCache(int budgetMegabytes)
-    : m_cache(budgetMegabytes * 1024)
+    : m_cache(budgetKilobytes(budgetMegabytes))
 {
 }
 
@@ -37,7 +45,12 @@ void PageCache::insert(const RenderKey &key, const QImage &image)
         return;
 
     const QMutexLocker locker(&m_mutex);
-    m_cache.insert(key, new QImage(image), costKilobytes(image));
+    const int cost = costKilobytes(image);
+    // A bitmap larger than the whole budget would evict everything else and
+    // then itself; serve it to the caller but do not cache it.
+    if (cost > m_cache.maxCost())
+        return;
+    m_cache.insert(key, new QImage(image), cost);
 }
 
 void PageCache::invalidatePage(int pageIndex)
@@ -59,7 +72,7 @@ void PageCache::clear()
 void PageCache::setBudgetMegabytes(int megabytes)
 {
     const QMutexLocker locker(&m_mutex);
-    m_cache.setMaxCost(qMax(16, megabytes) * 1024);
+    m_cache.setMaxCost(budgetKilobytes(megabytes));
 }
 
 int PageCache::budgetMegabytes() const

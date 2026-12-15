@@ -9,6 +9,7 @@
 #include <QThread>
 #include <QThreadPool>
 
+#include <cmath>
 #include <memory>
 
 namespace sweet::core {
@@ -65,23 +66,36 @@ RenderQueue::RenderQueue(QObject *parent)
 RenderQueue::~RenderQueue()
 {
     // Clearing this first means a job finishing on a worker thread right now
-    // returns without touching a queue that is already unwinding.
+    // returns without touching a queue that is already unwinding. Jobs hold
+    // the document and the alive flag by shared_ptr, so they can finish (or
+    // bail) safely without this queue. Waiting on the shared pool here used
+    // to block closing a tab until every other tab's renders finished too;
+    // the pool's post-routine still waits at application shutdown.
     m_alive->store(false);
     discardQueued();
-
-    // Outstanding jobs hold a shared_ptr to the document, so they can finish
-    // safely, but they must not outlive this object. Never ask for the pool here:
-    // during application shutdown it is already gone, and recreating it would
-    // start threads nothing will ever stop.
-    if (QThreadPool *pool = poolSlot())
-        pool->waitForDone();
 }
 
 void RenderQueue::setDocument(std::shared_ptr<PdfDocument> document)
 {
-    discardQueued();
+    invalidateContent();
     m_cache.clear();
     m_document = std::move(document);
+}
+
+void RenderQueue::invalidateContent()
+{
+    m_epoch->fetch_add(1, std::memory_order_relaxed);
+    {
+        const QMutexLocker locker(&m_pendingMutex);
+        m_pageEpochs.clear();
+    }
+    discardQueued();
+}
+
+void RenderQueue::invalidatePage(int pageIndex)
+{
+    const QMutexLocker locker(&m_pendingMutex);
+    m_pageEpochs[pageIndex] = m_pageEpochs.value(pageIndex, 0) + 1;
 }
 
 QImage RenderQueue::cached(const RenderKey &key) const
@@ -91,51 +105,70 @@ QImage RenderQueue::cached(const RenderKey &key) const
 
 QImage RenderQueue::request(int pageIndex, qreal scale, int rotation, RenderPriority priority)
 {
-    if (!m_document || pageIndex < 0 || pageIndex >= m_document->pageCount() || scale <= 0.0)
+    if (!m_document || pageIndex < 0 || pageIndex >= m_document->pageCount()
+        || !std::isfinite(scale) || scale <= 0.0)
         return {};
+    scale = qBound(0.01, scale, 32.0);
 
     const RenderKey key = RenderKey::make(pageIndex, scale, rotation);
     if (QImage hit = m_cache.image(key); !hit.isNull())
         return hit;
 
+    quint64 token = 0;
     {
         const QMutexLocker locker(&m_pendingMutex);
         if (m_pending.contains(key))
             return {};
-        m_pending.insert(key);
+        token = m_nextToken.fetch_add(1, std::memory_order_relaxed) + 1;
+        m_pending.insert(key, token);
     }
 
-    submit(key, priority);
+    submit(key, priority, token);
     return {};
 }
 
-void RenderQueue::submit(const RenderKey &key, RenderPriority priority)
+void RenderQueue::submit(const RenderKey &key, RenderPriority priority, quint64 token)
 {
-    const quint64 generation = m_generation.load(std::memory_order_relaxed);
+    const quint64 generation = m_generation->load(std::memory_order_relaxed);
+    const quint64 epoch = m_epoch->load(std::memory_order_relaxed);
+    quint64 pageEpoch = 0;
+    {
+        const QMutexLocker locker(&m_pendingMutex);
+        pageEpoch = m_pageEpochs.value(key.pageIndex, 0);
+    }
     auto document = m_document;
     auto alive = m_alive;
     QPointer<RenderQueue> self(this);
+    // Captured by value so a queued job can tell it is obsolete before it
+    // spends a full render on a view nobody is looking at any more.
+    auto generationCounter = m_generation;
+    auto epochCounter = m_epoch;
 
     renderPool()->start(
-        [self, alive, document, key, generation]() {
+        [self, alive, document, key, generation, epoch, pageEpoch, token, generationCounter,
+         epochCounter]() {
             QImage image;
             QString error;
-            try {
-                if (auto page = document->page(key.pageIndex))
-                    image = page->render(key.scale(), key.rotation);
-            } catch (const MuError &failure) {
-                error = failure.details();
-            } catch (const std::exception &failure) {
-                error = QString::fromUtf8(failure.what());
+            const bool obsolete = generationCounter->load(std::memory_order_relaxed) != generation
+                || epochCounter->load(std::memory_order_relaxed) != epoch;
+            if (!obsolete) {
+                try {
+                    if (auto page = document->page(key.pageIndex))
+                        image = page->render(key.scale(), key.rotation);
+                } catch (const MuError &failure) {
+                    error = failure.details();
+                } catch (const std::exception &failure) {
+                    error = QString::fromUtf8(failure.what());
+                }
             }
 
             if (!alive->load() || !self)
                 return;
 
             QMetaObject::invokeMethod(
-                self, [self, alive, key, image, generation, error]() {
+                self, [self, alive, key, image, generation, epoch, pageEpoch, token, error]() {
                     if (alive->load() && self)
-                        self->finish(key, image, generation, error);
+                        self->finish(key, image, generation, epoch, pageEpoch, token, error);
                 },
                 Qt::QueuedConnection);
         },
@@ -143,29 +176,38 @@ void RenderQueue::submit(const RenderKey &key, RenderPriority priority)
 }
 
 void RenderQueue::finish(const RenderKey &key, const QImage &image, quint64 generation,
-                         const QString &error)
+                         quint64 epoch, quint64 pageEpoch, quint64 token, const QString &error)
 {
+    bool currentPageEpoch = false;
     {
         const QMutexLocker locker(&m_pendingMutex);
-        m_pending.remove(key);
+        currentPageEpoch = m_pageEpochs.value(key.pageIndex, 0) == pageEpoch;
+        // Only the job that owns the pending entry may clear it; a stale
+        // finisher must not unblock a duplicate of the current job.
+        if (m_pending.value(key, 0) == token)
+            m_pending.remove(key);
     }
 
+    const bool currentEpoch = epoch == m_epoch->load(std::memory_order_relaxed);
+    const bool currentGeneration = generation == m_generation->load(std::memory_order_relaxed);
+    if (!currentEpoch || !currentGeneration || !currentPageEpoch)
+        return; // Obsolete: never cache, never signal.
+
     if (image.isNull()) {
-        qCWarning(lcRender) << "Render failed for page" << key.pageIndex + 1 << ":" << error;
-        Q_EMIT renderFailed(key.pageIndex, error);
+        const QString message =
+            error.isEmpty() ? QStringLiteral("The page could not be rendered") : error;
+        qCWarning(lcRender) << "Render failed for page" << key.pageIndex + 1 << ":" << message;
+        Q_EMIT renderFailed(key.pageIndex, message);
         return;
     }
 
     m_cache.insert(key, image);
-
-    // Stale bitmaps are still worth caching, but nothing is waiting for them.
-    if (generation == m_generation.load(std::memory_order_relaxed))
-        Q_EMIT rendered(key, image);
+    Q_EMIT rendered(key, image);
 }
 
 void RenderQueue::discardQueued()
 {
-    m_generation.fetch_add(1, std::memory_order_relaxed);
+    m_generation->fetch_add(1, std::memory_order_relaxed);
     const QMutexLocker locker(&m_pendingMutex);
     m_pending.clear();
 }

@@ -8,6 +8,7 @@
 #include <QSizeF>
 #include <QString>
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 
@@ -26,7 +27,12 @@ public:
     /// `parseMutex` is the document's parse lock, shared by every page of that
     /// document. MuPDF only allows one thread at a time to read from the file,
     /// so loading a page and building its display list must hold it.
-    PdfPage(fz_document *document, int index, std::mutex &parseMutex);
+    /// `owner` keeps the PdfDocument (and therefore the fz_document and the
+    /// parse mutex) alive for as long as this page exists. Without it a page
+    /// held by a render worker could outlive its document and dereference a
+    /// freed mutex and page.
+    PdfPage(fz_document *document, int index, std::recursive_mutex &parseMutex,
+            std::shared_ptr<const void> owner = {});
     ~PdfPage();
 
     PdfPage(const PdfPage &) = delete;
@@ -94,10 +100,14 @@ public:
 private:
     fz_display_list *displayList(fz_context *ctx) const;
 
+    std::shared_ptr<const void> m_owner;
     fz_page *m_page = nullptr;
     mutable fz_display_list *m_displayList = nullptr;
     mutable std::shared_ptr<const PageText> m_textLayer;
-    std::mutex *m_parseMutex = nullptr;
+    /// Bumped whenever the cached text layer is discarded, so a build that
+    /// started before an edit cannot store its stale result afterwards.
+    mutable std::atomic<quint64> m_textGeneration{ 0 };
+    std::recursive_mutex *m_parseMutex = nullptr;
     int m_index = -1;
     QSizeF m_sizePoints;
     fz_rect m_bounds{};
