@@ -668,7 +668,13 @@ bool setRect(PdfDocument &document, int pageIndex, int objectNumber, const QRect
                 for (int stroke = 0; stroke < strokes; ++stroke)
                     transformPairs(ctx, pdf_array_get(ctx, ink, stroke), from, rect);
             }
-            pdf_set_annot_rect(ctx, annot, toFzRect(rect));
+            // Geometry-driven types derive /Rect from their points and
+            // MuPDF rejects a direct rect write for them (Ink: "no Rect
+            // property"); pdf_update_annot recomputes it from the geometry.
+            const enum pdf_annot_type type = pdf_annot_type(ctx, annot);
+            if (type != PDF_ANNOT_INK && type != PDF_ANNOT_LINE
+                && type != PDF_ANNOT_POLYGON && type != PDF_ANNOT_POLY_LINE)
+                pdf_set_annot_rect(ctx, annot, toFzRect(rect));
             pdf_set_annot_modification_date(ctx, annot, QDateTime::currentSecsSinceEpoch());
         });
 
@@ -759,6 +765,22 @@ int removeAll(PdfDocument &document, bool includeLinks)
                 for (pdf_annot *annot : targets) {
                     pdf_delete_annot(ctx, page, annot);
                     ++removed;
+                }
+                if (includeLinks) {
+                    // Link annotations deleted above can leave the page's
+                    // link list stale; delete through the link API too.
+                    for (;;) {
+                        fz_link *first =
+                            fz_load_links(ctx, reinterpret_cast<fz_page *>(page));
+                        if (!first)
+                            break;
+                        fz_try(ctx)
+                            pdf_delete_link(ctx, page, first);
+                        fz_always(ctx)
+                            fz_drop_link(ctx, first);
+                        fz_catch(ctx)
+                            fz_rethrow(ctx);
+                    }
                 }
             }
             fz_always(ctx)

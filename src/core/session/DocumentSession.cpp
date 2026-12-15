@@ -857,6 +857,22 @@ bool DocumentSession::removeBookmark(const QList<int> &path)
     return changed;
 }
 
+bool DocumentSession::moveBookmark(const QList<int> &path, int delta)
+{
+    if (!m_document || !m_document->isPdf())
+        return false;
+    const bool moved = applyStructuralEdit(
+        tr("Move bookmark"),
+        [=](PdfDocument &document) {
+            if (!document.moveBookmark(path, delta))
+                throw MuError(tr("That bookmark cannot move any further."));
+        },
+        nullptr);
+    if (moved)
+        Q_EMIT outlineChanged();
+    return moved;
+}
+
 bool DocumentSession::addEmbeddedFile(const QString &name, const QByteArray &data,
                                       const QString &mimeType)
 {
