@@ -27,6 +27,15 @@ ctest --test-dir build --output-on-failure
 | Home screen | `src/ui/window/WelcomeView.*` |
 | Page interaction / inline text edit | `src/ui/viewer/PageView.*` |
 | CI / packages | `.github/workflows/`, `packaging/` |
+| Command palette / shortcuts / tabs | `src/ui/window/MainWindow.*` (actions are registered there) |
+| Page-range syntax (`all`/`odd`/`even`/lists) | `src/ui/dialogs/PageRangeInput.*` — reuse it, do not invent another |
+| Properties: contents, opening view, XMP, page images | `src/ui/panels/PropertiesPanel.*` over `PdfDocument` stats/preferences/XMP APIs |
+
+Some tested core APIs have no UI yet (attachment rename, comment resolved
+state, layer locks, fonts/JavaScript listing, outline import/export, crop
+box, form-field property editors). They are listed in
+[architecture.md](architecture.md#core-apis-without-a-ui-surface-yet); do not
+document them as user features until a widget exposes them.
 
 ## Tests and screenshots
 

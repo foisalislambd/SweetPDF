@@ -13,6 +13,13 @@ Everything below is in `main` and will go out with the next tagged release.
 
 ### Fixed
 
+- **Deep-audit fixes** — a line-by-line audit of the whole program fixed, among
+  others: tabs closing without asking about unsaved changes, single/two-page
+  layouts that behaved like continuous scroll, undo and tab-switching edge
+  cases, dialogs accepting invalid input, and links with non-web schemes
+  being handed to the operating system (only `http`, `https` and `mailto`
+  open now). OCR output and tessdata paths with non-ASCII characters also
+  work on Windows now, by staging through a temporary folder.
 - **Unicode file paths on Windows** — opening, saving, appending and
   password-checking a PDF whose path contains non-ASCII characters failed,
   because the path was handed to MuPDF in the Windows ANSI code page instead
@@ -27,6 +34,30 @@ Everything below is in `main` and will go out with the next tagged release.
 
 ### Added
 
+- **Command palette and shortcuts** — `Ctrl+K` finds and runs any command by
+  typing; a Keyboard Shortcuts dialog lists every binding. `Ctrl+Shift+T`
+  reopens the last closed document, `Ctrl+D` bookmarks the current page,
+  `Z` zooms to a dragged area and `Ctrl+Shift+Z` to the text selection.
+  Tabs have a right-click menu, and closing one with unsaved changes asks.
+- **Real paged layouts** — single-page and two-page views now page properly
+  instead of scrolling like the continuous layout (which remains, as does
+  two-page scroll).
+- **More markup** — polygon and polyline tools, squiggly underline, callouts
+  and stamps alongside the existing tools. *Export Comments* writes a summary
+  of every comment; *Remove Comments* and *Remove All Links* clear them in
+  one undo step. The bookmarks, comments and files panels gained filter boxes.
+- **Page ranges and order** — ranges accept `all`, `odd`, `even` and lists
+  everywhere they are asked for; *Reverse Pages* flips the document order and
+  *Delete Odd or Even* drops one side of a scanned booklet.
+- **Document inspection** — the Properties panel inspects contents (comments,
+  form fields, attachments, layers, images, fonts, word count), sets the
+  opening view other readers should use, views, edits or removes XMP
+  metadata, and saves images embedded on the current page. Attachments can
+  be removed from the Files panel.
+- **Export and dialogs** — pages export as SVG as well as PNG/JPEG; OCR
+  languages are listed by name; dialogs validate their input and remember
+  your last choices. Form fields respect required, read-only, multiline and
+  password flags in the panel.
 - **MuPDF 1.28.6** — `scripts/build-mupdf.sh` now builds MuPDF 1.28.6 (previously 1.28.5).
   The upstream change in 1.28.6 is the vendored Brotli 1.2.1. The script still
   links system libraries, so that Brotli bump applies when MuPDF is built

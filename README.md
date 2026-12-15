@@ -72,6 +72,9 @@ no files from an older build are left behind.
   they apply to what you draw next.
 5. **Undo freely.** `Ctrl+Z` reverses anything, including page moves. Nothing
   touches the file on disk until you press `Ctrl+S`.
+6. **Find any command.** `Ctrl+K` opens the command palette — type a few
+  letters instead of hunting through the ribbon. *Menu → Help → Keyboard
+  Shortcuts* lists every binding.
 
 Nothing you do is destructive until you save, so the fastest way to learn the
 program is to open a copy of something and try the tools.
@@ -91,9 +94,9 @@ program is to open a copy of something and try the tools.
 | **Ribbon**                             | Commands grouped by job: *Home*, *Edit*, *Comment*, *Page*, *View*, *Protect*, *Tools*. The *Menu* button on the left holds the file commands, recent files, preferences and help. |
 | **Navigation panel** (left, `Ctrl+B`)  | Six panels: *Pages* (thumbnails), *Marks* (bookmarks), *Notes* (comments), *Forms*, *Files* (attachments) and *Layers*.                                                            |
 | **Page canvas**                        | The document. A small floating bar carries the select and pan tools, zoom, and the page layout modes.                                                                              |
-| **Properties panel** (right, `Ctrl+J`) | Two parts. The top shows the settings of whichever tool is picked, and appears only when that tool has any. Below it: title, author, producer, page size, file size, encryption and what the document permits. |
+| **Properties panel** (right, `Ctrl+J`) | Two parts. The top shows the settings of whichever tool is picked, and appears only when that tool has any. Below it: file and page details, editable title/author/subject/keywords, encryption and permissions, a contents inspection (comments, fields, attachments, layers, images, fonts, words), the opening view other readers should use, XMP metadata, and the images embedded on the current page, which can be saved out. |
 | **Status bar**                         | Page number, zoom, layout and theme, with the page field ready for typing.                                                                                                         |
-| **Tabs**                               | Several documents at once. With session restore on, they come back next time.                                                                                                      |
+| **Tabs**                               | Several documents at once. Right-click a tab for close/duplicate/reveal actions; `Ctrl+Shift+T` reopens the last closed document, and closing a tab with unsaved changes asks first. With session restore on, tabs come back next time.                                                                                                      |
 
 
 
@@ -104,13 +107,19 @@ program is to open a copy of something and try the tools.
 
 ### Read and search
 
-- **Change layout** — *View* tab: single page, continuous or two-page, plus
-rotate-view which turns the display without changing the file.
+- **Change layout** — *View* tab: single page, continuous scroll, two-page or
+two-page scroll, plus rotate-view which turns the display without changing
+the file. `Z` zooms to an area you drag; `Ctrl+Shift+Z` zooms to the current
+text selection.
+- **Bookmark a page** — `Ctrl+D` adds the current page to the bookmarks
+(*Marks* panel, which has a filter box like the comments and files panels).
 - **Search** — `Ctrl+F`. The find bar can match whole words only or respect
 case; results are highlighted everywhere at once, not one at a time.
 - **Copy text** — drag with the select tool (`V`), then `Ctrl+C`. Selection
 snaps to words and lines, so table columns copy cleanly.
-- **Follow a link** — click it. Right-click a link to remove it.
+- **Follow a link** — click it. Only web (`http`/`https`) and mail links leave
+the document; other schemes in a crafted PDF are refused. Right-click a link
+to remove it, or use *Remove All Links* to strip every link at once.
 
 
 
@@ -120,9 +129,12 @@ snaps to words and lines, so table columns copy cleanly.
 drag across text. Its colour and opacity appear in the right-hand panel as soon
 as you pick it, and apply to the next mark you make.
 - **Draw or write** — *Draw* for freehand ink, *Note* for a sticky note, *Text*
-for a box of typed text, plus rectangles and ellipses.
+for a box of typed text, plus rectangles, ellipses, polygons, polylines,
+callouts and stamps. Squiggly underline sits next to highlight and strikeout.
 - **Review everything** — the *Notes* panel lists every annotation with its page
-and author; clicking one scrolls to it. `Delete` removes the selected one.
+and author; clicking one scrolls to it, and the filter box narrows the list.
+`Delete` removes the selected one. *Export Comments* writes a readable summary
+of every comment to a text file, and *Remove Comments* clears them all.
 
 Every mark is a real PDF annotation, so other viewers see them too.
 
@@ -137,6 +149,10 @@ selection to a new document. Right-click a thumbnail to duplicate it.
 - **Merge** — *Combine files* on the home screen, or *Merge* on the *Page* tab,
 appends other documents to this one.
 - **Split** — cut the document into several files at a page range you choose.
+- **Reverse** — *Reverse Pages* flips the whole document order in one undo step.
+- **Page ranges** — wherever a range is asked for, `all`, `odd` and `even` work
+as well as lists like `1-3, 7, 9-12`; there is also a *Delete Odd or Even*
+command for scanned booklets.
 
 Page operations are undoable like everything else.
 
@@ -157,6 +173,8 @@ words are really gone rather than covered up.
 right editor: text boxes, checkboxes, dropdowns. Values go straight into the
 document, and each change is one undo step.
 - **Reset** — *Reset form* in the panel puts every field back to its default.
+Required fields are counted while any are still empty, read-only fields cannot
+be edited, and multiline and password fields get the right editor.
 - **Sign** — *Sign* on the *Protect* tab. Draw with the mouse, type your name in a
 handwriting style, or import a photo of your signature; then drag a box where
 it goes, or apply it to every page.
@@ -178,9 +196,11 @@ The content underneath is removed from the file, not hidden.
 ### Convert and export
 
 - **Make a scan searchable** — *OCR* on the *Tools* tab runs Tesseract and adds
-an invisible text layer, so the scan can be searched and copied.
-- **Export** — pages as PNG or JPEG at a resolution you pick, the text as plain
-text, or the document as HTML.
+an invisible text layer, so the scan can be searched and copied. Languages are
+listed by name (English, German, …), and Unicode file paths work on Windows.
+- **Export** — pages as PNG, JPEG or SVG at a resolution you pick, the text as
+plain text, the document as HTML, a summary of all comments, or Office files
+(Word, Excel, PowerPoint). Dialogs remember your last choices.
 - **Print** — `Ctrl+P`, with the usual page range and printer options.
 - **Compress** — rewrites the file with tighter object streams.
 
@@ -203,6 +223,11 @@ text, or the document as HTML.
 | Delete selected comment       | `Delete`                     |
 | Cancel placement or selection | `Esc`                        |
 | Close document                | `Ctrl+W`                     |
+| Reopen closed document        | `Ctrl+Shift+T`               |
+| Next / previous tab           | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
+| Command palette               | `Ctrl+K`                     |
+| Bookmark this page            | `Ctrl+D`                     |
+| Zoom area / zoom to selection | `Z` / `Ctrl+Shift+Z`         |
 | Zoom in / out                 | `Ctrl++` / `Ctrl+-`          |
 | Actual size                   | `Ctrl+0`                     |
 | Fit page / fit width          | `Ctrl+1` / `Ctrl+2`          |
@@ -250,6 +275,9 @@ permissions forbid it. The *Properties* panel shows what is allowed.
 
 **A password is requested when I open a file.** That is the document's open
 password; SweetPDF only asks the once and never stores it.
+
+**Do Unicode file names work on Windows?** Yes — opening, saving, appending,
+OCR and export all handle non-ASCII paths.
 
 **Where are my settings stored?** In the usual place for your system:
 `~/.config/SweetPDF/` on Linux, the registry on Windows, `~/Library/Preferences`
@@ -324,25 +352,32 @@ document; without it they are skipped. Run them with `ctest --test-dir build`.
 
 ## What it does
 
-**Read** — open PDF, XPS, EPUB, CBZ, SVG, Markdown, HTML, plain text and FictionBook; continuous, single and two-page
-layouts; fit page or width; animated zoom and scrolling; thumbnails, bookmarks
-and document properties; clickable links; tabs, recent files and session
-restore; light and dark themes.
+**Read** — open PDF, XPS, EPUB, CBZ, SVG, Markdown, HTML, plain text and FictionBook; single, continuous, two-page and
+two-page-scroll layouts; fit page or width, zoom to a dragged area or to the
+selection; animated zoom and scrolling; thumbnails, bookmarks and document
+properties with a contents inspection, opening-view settings and XMP editing;
+clickable links (web and mail only); tabs with a context menu, reopen-closed,
+unsaved-close prompts, recent files and session restore; a command palette
+(`Ctrl+K`) and a shortcuts dialog; light and dark themes.
 
 **Select and search** — character-accurate text selection with word and line
 snapping, copy, select all, and a find bar with whole-word and case-sensitive
 matching that highlights hits across the whole document.
 
-**Mark up** — highlight, underline, strikeout, freehand ink, sticky notes, text
-boxes, rectangles and ellipses, with a shared colour and opacity, all written as
-real PDF annotations. The comments panel lists every one of them.
+**Mark up** — highlight, underline, strikeout, squiggly, freehand ink, sticky
+notes, text boxes, rectangles, ellipses, polygons, polylines, callouts and
+stamps, with a shared colour and opacity, all written as real PDF annotations.
+The comments panel lists and filters every one of them; comments can be
+exported as a summary or removed all at once, as can links.
 
 **Edit content** — add pictures, replace a picture you placed, add links to a URL
 or another page, and replace selected text (the old glyphs are redacted away, not
 just covered).
 
-**Organise pages** — insert blank pages or pages from another file, delete,
-duplicate, reorder by dragging thumbnails, rotate, extract, merge and split.
+**Organise pages** — insert blank pages or pages from another file, delete
+(including odd/even only), duplicate, reorder by dragging thumbnails, rotate,
+reverse, extract, merge and split. Page ranges accept `all`, `odd`, `even` and
+lists. Attachments can be added, saved out and removed from the *Files* panel.
 
 **Fill in forms** — the forms panel lists every field page by page with the right
 editor for its type, values are written straight into the document, and the form
@@ -354,10 +389,12 @@ by dragging a box or drop it on every page at once.
 **Protect** — AES-128 and AES-256 encryption with per-operation permissions, true
 redaction that removes the content underneath, and watermarks.
 
-**Convert** — OCR to a searchable PDF through Tesseract, export pages as images,
-plain text, HTML or Office files (Word, Excel, PowerPoint), import Office files,
-print, and compress. Header/footer, crop, deskew, compare, batch and sanitize
-tools live on the *Tools* tab.
+**Convert** — OCR to a searchable PDF through Tesseract (languages by name,
+Unicode paths on Windows), export pages as images or SVG, plain text, HTML, a
+comments summary or Office files (Word, Excel, PowerPoint), import Office
+files, print, and compress. Header/footer, crop, deskew, compare, batch and
+sanitize tools live on the *Tools* tab, and dialogs validate their input and
+remember your last choices.
 
 Every edit is one step on the undo stack, including page operations, which are
 undone by restoring the document exactly as it was.
@@ -476,8 +513,12 @@ and icon caches on install so the menu entry appears immediately.
    not: that needs MuPDF's PKCS#7 helper and OpenSSL, which this build does not
    link.
 11. **Conversion** — Office formats, in and out (Word, Excel, PowerPoint). *Done.*
-12. **Attachments and layers** — list embedded files and show or hide optional
-   content. *Done.*
+12. **Attachments and layers** — add, save out and remove embedded files, and
+   show or hide optional content. *Done.*
+13. **Document inspection** — contents statistics, opening-view preferences,
+   XMP view/edit/remove, and saving images embedded on a page. *Done.*
+14. **Everyday polish** — command palette, shortcuts dialog, reopen-closed,
+   real paged layouts, panel filters, odd/even page ranges. *Done.*
 
 
 
