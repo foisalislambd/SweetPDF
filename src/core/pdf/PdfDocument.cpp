@@ -1054,8 +1054,11 @@ bool PdfDocument::replaceTextLiteral(int index, const QString &from, const QStri
         const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
         fz_buffer *updated = nullptr;
         fz_var(updated);
-        const auto *hitData = reinterpret_cast<const unsigned char *>(hitBytes.constData());
-        const size_t hitSize = size_t(hitBytes.size());
+        const unsigned char *hitData =
+            reinterpret_cast<const unsigned char *>(hitBytes.constData());
+        size_t hitSize = size_t(hitBytes.size());
+        fz_var(hitData);
+        fz_var(hitSize);
         fz_try(ctx) {
             updated = fz_new_buffer_from_copied_data(ctx, hitData, hitSize);
             pdf_update_stream(ctx, pdf, hit, updated, 0);
