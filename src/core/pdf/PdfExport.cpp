@@ -5,12 +5,14 @@
 #include "core/pdf/PdfDocument.h"
 #include "core/util/Logging.h"
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QImage>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTextStream>
 
@@ -76,8 +78,24 @@ QStringList tessdataSearchPaths()
           << QStringLiteral("/usr/local/share/tessdata");
 #ifdef Q_OS_WIN
     paths << QStringLiteral("C:/Program Files/Tesseract-OCR/tessdata")
-          << QStringLiteral("C:/Program Files (x86)/Tesseract-OCR/tessdata");
+          << QStringLiteral("C:/Program Files (x86)/Tesseract-OCR/tessdata")
+          << QStringLiteral("C:/msys64/ucrt64/share/tessdata")
+          << QStringLiteral("C:/msys64/mingw64/share/tessdata");
 #endif
+    // Package managers (MSYS2, Homebrew, distro prefixes) put tessdata in
+    // share/ beside bin/. Deriving it from the tesseract executable and
+    // from our own install prefix finds those without a hard-coded list —
+    // the Windows CI install was invisible to the old list, so OCR silently
+    // skipped there.
+    const QString executable = QStandardPaths::findExecutable(QStringLiteral("tesseract"));
+    if (!executable.isEmpty()) {
+        const QDir binDir = QFileInfo(executable).absoluteDir();
+        paths << binDir.filePath(QStringLiteral("../share/tessdata"))
+              << binDir.filePath(QStringLiteral("../share/tesseract-ocr/tessdata"));
+    }
+    const QDir appDir(QCoreApplication::applicationDirPath());
+    paths << appDir.filePath(QStringLiteral("../share/tessdata"))
+          << appDir.filePath(QStringLiteral("tessdata"));
     return paths;
 }
 
