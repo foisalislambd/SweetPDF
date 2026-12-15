@@ -31,11 +31,13 @@ ctest --test-dir build --output-on-failure
 | Page-range syntax (`all`/`odd`/`even`/lists) | `src/ui/dialogs/PageRangeInput.*` — reuse it, do not invent another |
 | Properties: contents, opening view, XMP, page images | `src/ui/panels/PropertiesPanel.*` over `PdfDocument` stats/preferences/XMP APIs |
 
-Some tested core APIs have no UI yet (attachment rename, comment resolved
-state, layer locks, fonts/JavaScript listing, outline import/export, crop
-box, form-field property editors). They are listed in
-[architecture.md](architecture.md#core-apis-without-a-ui-surface-yet); do not
-document them as user features until a widget exposes them.
+The audit-wave core APIs (attachment rename, comment resolved state and
+reply threading, layer lock/add, fonts and JavaScript listing, outline
+import/export, crop box, form-field property editors, cancellable word and
+match counting) are wired into panels and dialogs; see
+[architecture.md](architecture.md#inspection-and-review-surfaces). The
+JavaScript dialog is remove-only by design — never add a way to create, edit
+or run a document script.
 
 ## Tests and screenshots
 

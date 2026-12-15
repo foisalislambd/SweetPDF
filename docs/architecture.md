@@ -49,26 +49,30 @@ Module detail: [`src/core/README.md`](../src/core/README.md),
 Text “editing” today redacts the old glyphs and places a FreeText replacement.
 True re-flow of existing font runs is on the roadmap.
 
-## Core APIs without a UI surface yet
+## Inspection and review surfaces
 
-The audit waves added tested `core` APIs that the widgets do not expose yet.
-They are part of the document model, not user features, until a panel or
-dialog wires them up:
+The audit waves added tested `core` APIs, and the integration pass wired
+them into panels and dialogs, so they are user features now:
 
-- Attachment rename (`PdfDocument::renameEmbeddedFile`), comment resolved/review state
-  (`PdfAnnotations::setResolved`, session wrapper), layer locked flag
-  (`PdfDocument::setLayerLocked`).
-- Font listing (`PdfDocument::fonts`), document JavaScript listing/removal
-  (`javaScriptActions` and friends — listing only, nothing is executed).
-- Outline export/import as indented text (`exportOutline`/`importOutline`),
-  page crop-box read/write (`pageCropBox`/`setPageCropBox`).
-- Form-field property editors (required/read-only flags and field data in
-  `PdfForms`), cancellable whole-document search and word counting behind
-  the contents statistics.
+- Attachment rename (`PdfDocument::renameEmbeddedFile`) in the Files panel;
+  comment resolved/reopen, reply threading and print/hidden flags
+  (`PdfAnnotations::setResolved` and friends, session wrappers) in the
+  comments panel and selection properties; layer lock and add-layer
+  (`PdfDocument::setLayerLocked`) in the Layers panel.
+- Font listing (`PdfDocument::fonts`) in the Fonts dialog; document
+  JavaScript listing/removal (`javaScriptActions` and friends) in the
+  Document JavaScript dialog — remove-only by design, nothing is executed
+  and there is no way to add or edit a script.
+- Outline export/import as indented text (`exportOutline`/`importOutline`)
+  and the crop-box editor (`pageCropBox`/`setPageCropBox`, current page or
+  every page).
+- Form-field property editors in the Forms panel (maximum length, required,
+  read-only, editable combo, multi-select), and cancellable whole-document
+  word counting and match counting behind progress dialogs.
 
-Wiring any of these up means: a session-level undoable wrapper where the
-document changes, a widget that reads state from the session, and a test in
-`sweetpdf_edit_test` for the core half.
+The pattern for wiring a core API up stays: a session-level undoable wrapper
+where the document changes, a widget that reads state from the session, and
+a test in `sweetpdf_edit_test` for the core half.
 
 ## Libraries
 

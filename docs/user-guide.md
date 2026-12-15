@@ -34,13 +34,19 @@ a word, triple-click a line where supported.
 
 **Find** — `Ctrl+F`. Matches highlight across the document; `F3` / `Shift+F3`
 walk through them. The `.*` button treats the query as a regular expression.
+**Word Count** reports words and characters; **Count Matches** counts a word
+or phrase with the same case / whole-word / regex options. Both scan with a
+progress dialog you can cancel.
 
 **Markup** — Comment or Home ribbon: Highlight, Underline, Strike, Squiggly,
 Draw, Note, Text, shapes including Polygon and Polyline, Callout, Stamp.
 Colours and opacity live in the right-hand tool options. The comments panel
 filters by text; **Export Comments** saves a summary of all comments, and
 **Remove Comments** / **Remove All Links** clear them in one undo step. Links
-only open web and mail addresses — other schemes are refused.
+only open web and mail addresses — other schemes are refused. In the comments
+panel, **Resolve** / **Reopen** tracks finished threads, **Reply** answers a
+comment (replies stay threaded under it), and a comment's right-click menu
+toggles whether it prints with the page or is hidden.
 
 **Edit text** — Edit → **Edit** tool, click a line (or drag a range), type, then
 **Enter** or click away. The old glyphs are redacted and the new wording is
@@ -49,7 +55,8 @@ written as a FreeText annotation (not a full re-flow of the original font run).
 **Pages** — Insert, delete, extract, duplicate, rotate, reverse; drag
 thumbnails to reorder. Merge and split live under Page / Tools. Page ranges
 accept `all`, `odd`, `even` and lists like `1-3, 7`; **Delete Odd or Even**
-removes one side of a scanned booklet.
+removes one side of a scanned booklet. **Crop Box** sets the exact crop
+rectangle in points for the current page or every page.
 
 **Layout and zoom** — Single page, continuous, two-page and two-page scroll
 are real paged layouts. `Z` zooms to a dragged area, `Ctrl+Shift+Z` to the
@@ -57,7 +64,9 @@ text selection, `Ctrl+D` bookmarks the current page.
 
 **Forms** — Forms panel lists fields; fill values in place. Required fields
 are counted while empty; read-only, multiline and password fields behave as
-the document specifies. Flatten bakes them into page content.
+the document specifies. Selecting a field also lets you change its
+properties: maximum length, required, read-only, editable combo box and
+multi-select list. Flatten bakes them into page content.
 
 **Sign** — Draw, type or import a signature and place it on one page or all.
 
@@ -66,9 +75,21 @@ the find-bar redact button) then **Apply**; watermarks.
 
 **Bookmarks** — the Marks panel can add the current page (`Ctrl+D`), add a
 child, move an entry up or down, rename or delete it, and filter the list.
+**Export Bookmarks** writes the outline to a text file (tabs for depth,
+title, tab, page number); **Import Bookmarks** replaces the outline from
+such a file, undoably.
 
 **Files** — the Files panel lists and filters embedded files, can attach a new
-one, save one out, and remove one.
+one, save one out, rename one, and remove one.
+
+**Layers** — the Layers panel shows or hides optional-content layers, locks
+a layer so it cannot be toggled, and adds a new layer by name.
+
+**Fonts and scripts** — **Fonts** lists each font's type and whether it is
+embedded or subset. **Document JavaScript** lists scripts embedded in the
+file and shows their code; scripts can be malicious, SweetPDF never runs
+them, and the dialog only removes them (one, or all including open actions),
+undoably.
 
 **Page labels** — Page → **Labels** sets the printed numbering from a page.
 

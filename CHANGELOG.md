@@ -34,6 +34,20 @@ Everything below is in `main` and will go out with the next tagged release.
 
 ### Added
 
+- **Review and inspection tools** — comments can be resolved and reopened,
+  replies thread under the comment they answer, and each annotation's
+  print/hidden flags are toggles in the Notes panel and selection
+  properties. Attachments can be renamed, layers can be locked and new
+  layers added, and form fields expose property editors (maximum length,
+  required, read-only, editable combo box, multi-select list). A *Fonts*
+  dialog lists each font's type and embedded/subset state, and a *Document
+  JavaScript* dialog lists embedded scripts with their code and removes one
+  or all of them — remove-only by design, since PDF scripts can be
+  malicious and SweetPDF never runs them.
+- **Bookmarks, crop box and counting** — the outline exports to and imports
+  from a plain text file, a crop-box editor sets the exact rectangle in
+  points for one page or every page, and *Word Count* / *Count Matches*
+  scan the whole document with progress that can be cancelled.
 - **Command palette and shortcuts** — `Ctrl+K` finds and runs any command by
   typing; a Keyboard Shortcuts dialog lists every binding. `Ctrl+Shift+T`
   reopens the last closed document, `Ctrl+D` bookmarks the current page,

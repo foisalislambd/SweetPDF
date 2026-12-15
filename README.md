@@ -115,6 +115,10 @@ text selection.
 (*Marks* panel, which has a filter box like the comments and files panels).
 - **Search** — `Ctrl+F`. The find bar can match whole words only or respect
 case; results are highlighted everywhere at once, not one at a time.
+- **Count words or matches** — *Word Count* reports words, characters
+(without spaces) and pages scanned; *Count Matches* counts a word or phrase
+with the same case, whole-word and regular-expression options as find. Both
+show progress and can be cancelled on a long document.
 - **Copy text** — drag with the select tool (`V`), then `Ctrl+C`. Selection
 snaps to words and lines, so table columns copy cleanly.
 - **Follow a link** — click it. Only web (`http`/`https`) and mail links leave
@@ -136,6 +140,13 @@ and author; clicking one scrolls to it, and the filter box narrows the list.
 `Delete` removes the selected one. *Export Comments* writes a readable summary
 of every comment to a text file, and *Remove Comments* clears them all.
 
+- **Resolve and reply** — in the *Notes* panel, *Resolve* marks a comment
+done (and *Reopen* undoes that); resolved comments are counted and shown
+muted. *Reply* answers a comment, and replies stay threaded under the
+comment they answer. A comment's right-click menu (or the selection
+properties) also toggles whether it prints with the page, or is hidden on
+screen and in print.
+
 Every mark is a real PDF annotation, so other viewers see them too.
 
 ### Organise pages
@@ -153,6 +164,11 @@ appends other documents to this one.
 - **Page ranges** — wherever a range is asked for, `all`, `odd` and `even` work
 as well as lists like `1-3, 7, 9-12`; there is also a *Delete Odd or Even*
 command for scanned booklets.
+- **Crop box** — *Crop Box* edits the exact crop rectangle in points (left,
+bottom, width, height) for the current page or every page, as one undo step.
+- **Bookmarks in and out** — *Export Bookmarks* writes the outline to a text
+file (tabs for depth, title, tab, page number); *Import Bookmarks* reads
+such a file back and replaces the outline, undoably.
 
 Page operations are undoable like everything else.
 
@@ -175,6 +191,10 @@ document, and each change is one undo step.
 - **Reset** — *Reset form* in the panel puts every field back to its default.
 Required fields are counted while any are still empty, read-only fields cannot
 be edited, and multiline and password fields get the right editor.
+- **Field properties** — select a field in the *Forms* panel to change how
+it behaves: maximum length for text fields, required, read-only, editable
+combo box (type a value that is not in the list) and multi-select list box.
+Each change is undoable.
 - **Sign** — *Sign* on the *Protect* tab. Draw with the mouse, type your name in a
 handwriting style, or import a photo of your signature; then drag a box where
 it goes, or apply it to every page.
@@ -190,6 +210,21 @@ commenting, filling forms, assembling).
   the redact button on the find bar) to mark every hit, then *Apply Redactions*.
 The content underneath is removed from the file, not hidden.
 - **Watermark** — text or an image, with rotation, opacity and a page range.
+- **Document JavaScript** — *Document JavaScript* lists the scripts embedded
+in the file and shows their code. Scripts in a PDF can be malicious, so
+SweetPDF never runs them — and this dialog is remove-only by design: remove
+one script, or all of them (including open actions), undoably. There is no
+way to add or edit a script.
+
+### Inspect a document
+
+- **Fonts** — *Fonts* lists every font the document uses, its type, and
+whether it is embedded or subset. A font that is not embedded is substituted
+by the reader, so the document may look different elsewhere.
+- **Attachments** — the *Files* panel attaches, saves out, renames and
+removes embedded files. Renaming is undoable.
+- **Layers** — the *Layers* panel shows or hides optional-content layers,
+locks a layer so it cannot be toggled, and adds a new layer by name.
 
 
 
