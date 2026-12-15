@@ -87,6 +87,17 @@ public:
     // without a drag drops a picture at its natural size and cancels a link,
     // which has no natural size.
 
+    /// Vertex-by-vertex shape tools. These live in the view rather than in
+    /// core::Tool (which has no polygon/polyline entry yet); the session tool
+    /// is parked on Shape meanwhile so the tool-options panel shows the
+    /// colour, fill and border width the new annotation will use.
+    enum class VertexTool { None, Polygon, PolyLine };
+    void setVertexTool(VertexTool tool);
+    VertexTool vertexTool() const noexcept { return m_vertexTool; }
+
+    /// Arms a one-shot marquee zoom: the next drag zooms to that rectangle.
+    void beginZoomArea();
+
     void beginImagePlacement(const QImage &image, const QString &commandText);
     void beginLinkPlacement(const QString &uri);
     void cancelPlacement();
@@ -160,6 +171,13 @@ private:
     /// Turns whatever the current tool was drawing into an annotation.
     void commitPendingAnnotation();
 
+    /// Finishes the polygon/polyline in progress (Enter, double-click, or
+    /// clicking the first vertex). Too few vertices just cancels.
+    void finishVertexShape();
+    void cancelVertexShape();
+    /// Zooms so `area` (page points on `pageIndex`) fills the viewport.
+    void zoomToPageRect(int pageIndex, const QRectF &area);
+
     /// Turns the dragged box into the picture or link that was armed.
     void commitPlacement();
 
@@ -227,6 +245,13 @@ private:
     QImage m_placementImage;
     QString m_placementText;
     QString m_placementUri;
+
+    VertexTool m_vertexTool = VertexTool::None;
+    int m_vertexPage = -1;
+    QList<QPointF> m_vertexPoints; ///< Committed vertices, page points.
+    QPointF m_vertexHover;         ///< Pointer position, for the preview edge.
+    bool m_hasVertexHover = false;
+    bool m_zoomAreaArmed = false;  ///< Next drag is a marquee zoom.
 
     int m_selectedAnnotationPage = -1;
     int m_selectedAnnotation = 0;

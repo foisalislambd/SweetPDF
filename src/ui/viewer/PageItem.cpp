@@ -265,6 +265,27 @@ void PageItem::paintOverlay(QPainter *painter, const Palette &colors)
         }
     }
 
+    // Polygon/polyline being placed vertex by vertex, with a handle on each
+    // committed vertex so the next click's target is obvious.
+    if (!m_overlay.pendingPolygon.isEmpty()) {
+        const QColor tool = m_overlay.toolColor.isValid() ? m_overlay.toolColor : colors.accent;
+        QPen pen(tool, m_overlay.toolWidth, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+        painter->setPen(pen);
+        if (m_overlay.pendingPolygonClosed && m_overlay.toolFill.isValid()) {
+            QColor fill = m_overlay.toolFill;
+            fill.setAlphaF(0.35f);
+            painter->setBrush(fill);
+            painter->drawPolygon(m_overlay.pendingPolygon);
+        } else {
+            painter->setBrush(Qt::NoBrush);
+            painter->drawPolyline(m_overlay.pendingPolygon);
+        }
+        painter->setPen(QPen(tool, 0.8));
+        painter->setBrush(colors.surface);
+        for (const QPointF &vertex : m_overlay.pendingPolygon)
+            painter->drawEllipse(vertex, 2.2, 2.2);
+    }
+
     if (!m_overlay.pendingShape.isNull()) {
         const QColor tool = m_overlay.toolColor.isValid() ? m_overlay.toolColor : colors.accent;
         switch (m_overlay.pendingShapeKind) {

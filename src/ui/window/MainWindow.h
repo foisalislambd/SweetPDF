@@ -67,6 +67,7 @@ public Q_SLOTS:
     void exportImages();
     void exportText();
     void exportHtml();
+    void exportSvg();
 
     // --- Pages -----------------------------------------------------------
     void insertBlankPage();
@@ -84,6 +85,7 @@ public Q_SLOTS:
     void deleteOddOrEvenPages();
     void convertToGrayscale();
     void removeAllComments();
+    void removeAllLinks();
     void exportComments();
     void showDocumentStats();
     void reloadDocument();
