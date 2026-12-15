@@ -327,6 +327,61 @@ Annotation describe(fz_context *ctx, pdf_annot *annot, int pageIndex)
     return described;
 }
 
+/// The page's raw /Annots entries. MuPDF's annotation chain drops hidden
+/// annotations when a page is (re)loaded, so anything that must still see
+/// them - listing, unhiding - has to look here as well.
+QList<pdf_obj *> rawAnnots(fz_context *ctx, pdf_document *pdf, int pageIndex)
+{
+    QList<pdf_obj *> entries;
+    pdf_obj *pageObject = pdf_lookup_page_obj(ctx, pdf, pageIndex);
+    pdf_obj *annots = pageObject ? pdf_dict_gets(ctx, pageObject, "Annots") : nullptr;
+    if (!annots || !pdf_is_array(ctx, annots))
+        return entries;
+    const int count = pdf_array_len(ctx, annots);
+    for (int index = 0; index < count; ++index)
+        entries.append(pdf_array_get(ctx, annots, index));
+    return entries;
+}
+
+/// Enough of an annotation for the panels, read straight from its
+/// dictionary. Used for entries MuPDF's chain does not surface (hidden
+/// ones); geometry detail is left to the chain path.
+Annotation describeRaw(fz_context *ctx, pdf_obj *object, int pageIndex)
+{
+    Annotation described;
+    described.pageIndex = pageIndex;
+    described.objectNumber = pdf_to_num(ctx, object);
+    if (const char *subtype = pdf_to_name(ctx, pdf_dict_gets(ctx, object, "Subtype")))
+        described.type = fromMuType(pdf_annot_type_from_string(ctx, subtype));
+    described.editable = described.type != AnnotationType::Widget
+        && described.type != AnnotationType::Other && described.type != AnnotationType::Link;
+    if (pdf_obj *rect = pdf_dict_gets(ctx, object, "Rect"); rect && pdf_is_array(ctx, rect)
+        && pdf_array_len(ctx, rect) == 4) {
+        const qreal x0 = pdf_to_real(ctx, pdf_array_get(ctx, rect, 0));
+        const qreal y0 = pdf_to_real(ctx, pdf_array_get(ctx, rect, 1));
+        const qreal x1 = pdf_to_real(ctx, pdf_array_get(ctx, rect, 2));
+        const qreal y1 = pdf_to_real(ctx, pdf_array_get(ctx, rect, 3));
+        described.rect = QRectF(QPointF(x0, y0), QPointF(x1, y1)).normalized();
+    }
+    if (const char *contents = pdf_to_text_string(ctx, pdf_dict_gets(ctx, object, "Contents")))
+        described.contents = QString::fromUtf8(contents);
+    if (const char *author = pdf_to_text_string(ctx, pdf_dict_gets(ctx, object, "T")))
+        described.author = QString::fromUtf8(author);
+    if (pdf_obj *parent = pdf_dict_gets(ctx, object, "IRT"))
+        described.inReplyTo = pdf_to_num(ctx, parent);
+    if (const char *state = pdf_to_name(ctx, pdf_dict_gets(ctx, object, "State")))
+        described.state = QString::fromUtf8(state);
+    described.resolved = described.state == QStringLiteral("Completed")
+        || described.state == QStringLiteral("Accepted");
+    const int flags = pdf_to_int(ctx, pdf_dict_gets(ctx, object, "F"));
+    described.print = (flags & PDF_ANNOT_IS_PRINT) != 0;
+    described.hidden = (flags & PDF_ANNOT_IS_HIDDEN) != 0;
+    described.opacity = qBound(0.0, pdf_to_real(ctx, pdf_dict_gets(ctx, object, "CA")), 1.0);
+    if (described.opacity == 0.0)
+        described.opacity = 1.0; // /CA absent reads as 0; the default is opaque.
+    return described;
+}
+
 /// Runs `visitor` for the annotation with `objectNumber`, with the page loaded.
 /// Returns false when the annotation is not there.
 template <typename Visitor>
@@ -381,9 +436,22 @@ QList<Annotation> onPage(const PdfDocument &document, int pageIndex)
     fz_var(page);
     fz_try(ctx) {
         page = pdf_load_page(ctx, pdf, pageIndex);
+        QList<int> seen;
         for (pdf_annot *annot = pdf_first_annot(ctx, page); annot;
              annot = pdf_next_annot(ctx, annot)) {
             found.append(describe(ctx, annot, pageIndex));
+            seen.append(found.last().objectNumber);
+        }
+        // Hidden annotations fall out of MuPDF's chain on reload; without
+        // this they would vanish from the panels and could never be unhidden.
+        for (pdf_obj *entry : rawAnnots(ctx, pdf, pageIndex)) {
+            const int number = pdf_to_num(ctx, entry);
+            if (number == 0 || seen.contains(number))
+                continue;
+            const Annotation raw = describeRaw(ctx, entry, pageIndex);
+            if (raw.type == AnnotationType::Widget || raw.type == AnnotationType::Link)
+                continue; // Widgets and links have their own chains and panels.
+            found.append(raw);
         }
     }
     fz_always(ctx)
@@ -765,25 +833,62 @@ bool setResolved(PdfDocument &document, int pageIndex, int objectNumber, bool re
 bool setFlags(PdfDocument &document, int pageIndex, int objectNumber, bool print, bool hidden)
 {
     document.ensureStructure();
-    const bool changed = withAnnotation(
-        document, pageIndex, objectNumber,
-        [print, hidden](fz_context *ctx, pdf_page *, pdf_annot *annot) {
-            // Read-modify-write: /F carries bits this API does not model
-            // (invisible, no-zoom, read-only, locked, …), and writing only
-            // the two known bits would silently clear them.
-            int flags = pdf_annot_flags(ctx, annot);
+    pdf_document *pdf = document.pdfHandle();
+    if (!pdf || pageIndex < 0 || pageIndex >= document.pageCount() || objectNumber == 0)
+        return false;
+
+    fz_context *ctx = MuContext::forThread();
+    const std::lock_guard<std::recursive_mutex> guard(document.parseMutex());
+    bool changed = false;
+    fz_var(changed);
+    fz_try(ctx) {
+        // Write /F on the dictionary itself, found through the raw /Annots
+        // array: pdf_set_annot_flags alone does not survive a save, and a
+        // hidden annotation is not in MuPDF's chain to be found at all.
+        // Read-modify-write keeps the bits this API does not model
+        // (invisible, no-zoom, read-only, locked, ...).
+        for (pdf_obj *entry : rawAnnots(ctx, pdf, pageIndex)) {
+            if (pdf_to_num(ctx, entry) != objectNumber)
+                continue;
+            int flags = pdf_to_int(ctx, pdf_dict_gets(ctx, entry, "F"));
             flags = print ? (flags | PDF_ANNOT_IS_PRINT) : (flags & ~PDF_ANNOT_IS_PRINT);
             flags = hidden ? (flags | PDF_ANNOT_IS_HIDDEN) : (flags & ~PDF_ANNOT_IS_HIDDEN);
-            pdf_set_annot_flags(ctx, annot, flags);
-            pdf_set_annot_modification_date(ctx, annot, QDateTime::currentSecsSinceEpoch());
-        });
+            pdf_dict_puts_drop(ctx, entry, "F", pdf_new_int(ctx, flags));
+            changed = true;
+            break;
+        }
+        if (changed) {
+            // Keep the in-memory chain in step where the annotation is in
+            // it, so rendering and describe() agree without a reload. No
+            // pdf_update_annot: flags need no new appearance.
+            pdf_page *page = pdf_load_page(ctx, pdf, pageIndex);
+            for (pdf_annot *annot = pdf_first_annot(ctx, page); annot;
+                 annot = pdf_next_annot(ctx, annot)) {
+                if (pdf_to_num(ctx, pdf_annot_obj(ctx, annot)) == objectNumber) {
+                    int flags = pdf_annot_flags(ctx, annot);
+                    flags = print ? (flags | PDF_ANNOT_IS_PRINT)
+                                  : (flags & ~PDF_ANNOT_IS_PRINT);
+                    flags = hidden ? (flags | PDF_ANNOT_IS_HIDDEN)
+                                   : (flags & ~PDF_ANNOT_IS_HIDDEN);
+                    pdf_set_annot_flags(ctx, annot, flags);
+                    pdf_set_annot_modification_date(ctx, annot,
+                                                    QDateTime::currentSecsSinceEpoch());
+                    break;
+                }
+            }
+            fz_drop_page(ctx, reinterpret_cast<fz_page *>(page));
+        }
+    }
+    fz_catch(ctx) {
+        qCWarning(lcPdf) << "Annotation flag edit failed:" << MuContext::lastError(ctx);
+        return false;
+    }
     if (changed) {
         if (auto page = document.page(pageIndex))
             page->discardDisplayList();
     }
     return changed;
 }
-
 bool hasPendingRedactions(const PdfDocument &document, int pageIndex)
 {
     const QList<Annotation> found = onPage(document, pageIndex);
