@@ -984,11 +984,20 @@ int main(int argc, char *argv[])
             auto flagsReopened = PdfDocument::openFromBytes(document->toBytes(), QString());
             bool flagsSurviveSave = false;
             for (const Annotation &annotation : annotations::onPage(*flagsReopened, 0)) {
-                if (annotation.objectNumber == parent)
+                // Matched by contents, not object number: the default save
+                // garbage-collects, which renumbers objects in the output
+                // (and in this document), so `parent` no longer names it.
+                if (annotation.contents == QStringLiteral("parent comment"))
                     flagsSurviveSave = !annotation.print && annotation.hidden;
             }
             check(flagsSurviveSave, "print/hidden flags survive a save and reopen");
-            check(annotations::setFlags(*document, 0, parent, true, false),
+            int parentNow = 0;
+            for (const Annotation &annotation : annotations::onPage(*document, 0)) {
+                if (annotation.contents == QStringLiteral("parent comment"))
+                    parentNow = annotation.objectNumber;
+            }
+            check(parentNow != 0, "hidden annotation is still listed after a save");
+            check(annotations::setFlags(*document, 0, parentNow, true, false),
                   "annotation flags can be restored");
             check(!annotations::setFlags(*document, 0, 999999, true, false),
                   "setting flags on a missing annotation is refused");
