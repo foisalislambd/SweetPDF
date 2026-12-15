@@ -1,9 +1,17 @@
 #include "ui/panels/CommentsPanel.h"
 
+#include "core/pdf/PdfExport.h"
 #include "core/session/DocumentSession.h"
 #include "ui/theme/Theme.h"
 
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QHBoxLayout>
 #include <QInputDialog>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QSaveFile>
+#include <QTextStream>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
@@ -57,6 +65,10 @@ QString iconNameFor(core::AnnotationType type)
         return QStringLiteral("redact");
     case core::AnnotationType::Stamp:
         return QStringLiteral("stamp");
+    case core::AnnotationType::Polygon:
+        return QStringLiteral("polygon");
+    case core::AnnotationType::PolyLine:
+        return QStringLiteral("polyline");
     default:
         return QStringLiteral("comment");
     }
@@ -107,6 +119,68 @@ CommentsPanel::CommentsPanel(QWidget *parent)
     m_list->setContextMenuPolicy(Qt::CustomContextMenu);
     m_list->setAccessibleName(tr("Comments"));
     listLayout->addWidget(m_list, 1);
+
+    auto *actions = new QHBoxLayout;
+    actions->setContentsMargins(8, 4, 8, 8);
+    m_exportSummary = new QPushButton(tr("Export summary…"), listPage);
+    m_exportSummary->setIcon(icon(QStringLiteral("export")));
+    m_exportSummary->setAccessibleName(tr("Export comment summary"));
+    m_exportSummary->setToolTip(tr("Save every comment as a readable text summary."));
+    connect(m_exportSummary, &QPushButton::clicked, this, [this] {
+        if (!m_session || !m_session->isLoaded())
+            return;
+        const QString summary = core::exporter::annotationSummary(*m_session->document());
+        if (summary.isEmpty()) {
+            Q_EMIT statusMessage(tr("There are no comments to export."));
+            return;
+        }
+        QString suggested = QFileInfo(m_session->document()->filePath()).completeBaseName();
+        if (suggested.isEmpty())
+            suggested = tr("comments");
+        suggested += QStringLiteral("-comments.txt");
+        const QString path = QFileDialog::getSaveFileName(
+            this, tr("Export comment summary"), suggested, tr("Text files (*.txt)"));
+        if (path.isEmpty())
+            return;
+        QSaveFile file(path);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            Q_EMIT statusMessage(tr("Could not write %1.").arg(QFileInfo(path).fileName()));
+            return;
+        }
+        QTextStream stream(&file);
+        stream.setEncoding(QStringConverter::Utf8);
+        stream << summary;
+        stream.flush();
+        if (!file.commit()) {
+            Q_EMIT statusMessage(tr("Could not write %1.").arg(QFileInfo(path).fileName()));
+            return;
+        }
+        Q_EMIT statusMessage(tr("Comment summary saved to %1.").arg(QFileInfo(path).fileName()));
+    });
+    actions->addWidget(m_exportSummary);
+
+    m_removeAll = new QPushButton(tr("Remove all"), listPage);
+    m_removeAll->setIcon(icon(QStringLiteral("remove-all")));
+    m_removeAll->setAccessibleName(tr("Remove all comments"));
+    m_removeAll->setToolTip(tr("Remove every markup annotation. Links and form fields stay. "
+                               "This can be undone."));
+    connect(m_removeAll, &QPushButton::clicked, this, [this] {
+        if (!m_session || m_list->count() == 0)
+            return;
+        const auto answer = QMessageBox::question(
+            this, tr("Remove all comments"),
+            tr("Remove all %n comment(s) and markup from this PDF? Links and form fields "
+               "stay. You can undo this.",
+               nullptr, m_list->count()),
+            QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+        if (answer != QMessageBox::Yes)
+            return;
+        const int removed = m_session->removeAllAnnotations(false);
+        Q_EMIT statusMessage(removed > 0 ? tr("Removed %n comment(s).", nullptr, removed)
+                                         : tr("Nothing was removed."));
+    });
+    actions->addWidget(m_removeAll);
+    listLayout->addLayout(actions);
     stack->addWidget(listPage);
     auto *deleteShortcut = new QShortcut(QKeySequence::Delete, m_list);
     deleteShortcut->setContext(Qt::WidgetShortcut);
@@ -239,9 +313,14 @@ void CommentsPanel::rebuild()
         const QColor tint = annotation.color.isValid() ? annotation.color
                                                        : Theme::instance().palette().textMuted;
         item->setIcon(Theme::instance().icon(iconNameFor(annotation.type), tint));
-        item->setToolTip(annotation.contents.isEmpty()
-                             ? core::annotations::displayName(annotation.type)
-                             : annotation.contents);
+        QString tip = annotation.contents.isEmpty()
+            ? core::annotations::displayName(annotation.type)
+            : annotation.contents;
+        if (annotation.hidden)
+            tip += tr("\nHidden on screen and in print");
+        else if (!annotation.print)
+            tip += tr("\nShown on screen, not printed");
+        item->setToolTip(tip);
     }
 
     m_emptyState->setVisible(m_list->count() == 0);

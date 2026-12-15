@@ -91,6 +91,7 @@ Sidebar::Sidebar(QWidget *parent)
     connect(m_forms, &FormsPanel::statusMessage, this, &Sidebar::statusMessage);
     connect(m_comments, &CommentsPanel::annotationActivated, this,
             &Sidebar::annotationActivated);
+    connect(m_comments, &CommentsPanel::statusMessage, this, &Sidebar::statusMessage);
     connect(m_thumbnails, &ThumbnailPanel::extractRequested, this, &Sidebar::extractRequested);
     connect(m_thumbnails, &ThumbnailPanel::insertFileRequested, this,
             &Sidebar::insertFileRequested);

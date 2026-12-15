@@ -9,11 +9,16 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QLocale>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QStackedLayout>
 #include <QVBoxLayout>
 
 namespace sweet::ui {
+namespace {
+constexpr int nameRole = Qt::UserRole + 1;
+constexpr int documentLevelRole = Qt::UserRole + 2;
+} // namespace
 
 AttachmentsPanel::AttachmentsPanel(QWidget *parent)
     : QWidget(parent)
@@ -67,10 +72,44 @@ AttachmentsPanel::AttachmentsPanel(QWidget *parent)
         }
         Q_EMIT saveRequested(row);
     });
+    auto *remove = new QPushButton(tr("Remove"), page);
+    m_remove = remove;
+    remove->setEnabled(false);
+    remove->setIcon(icon(QStringLiteral("trash")));
+    remove->setAccessibleName(tr("Remove selected attachment"));
+    remove->setToolTip(tr("Remove the selected embedded file. This can be undone."));
+    connect(remove, &QPushButton::clicked, this, [this] {
+        QListWidgetItem *item = m_files->currentItem();
+        if (!item || !m_session) {
+            Q_EMIT statusMessage(tr("Select an embedded file first."));
+            return;
+        }
+        if (!item->data(documentLevelRole).toBool()) {
+            Q_EMIT statusMessage(
+                tr("That file is attached to a page annotation, so it is removed with the "
+                   "annotation, not here."));
+            return;
+        }
+        const QString name = item->data(nameRole).toString();
+        const auto answer = QMessageBox::question(
+            this, tr("Remove attachment"),
+            tr("Remove “%1” from this PDF? You can undo this.").arg(name),
+            QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+        if (answer != QMessageBox::Yes)
+            return;
+        if (m_session->removeEmbeddedFile(name))
+            Q_EMIT statusMessage(tr("Removed “%1”.").arg(name));
+        else
+            Q_EMIT statusMessage(tr("Could not remove “%1”.").arg(name));
+    });
     buttons->addWidget(add);
     buttons->addWidget(save);
-    connect(m_files, &QListWidget::currentRowChanged, this,
-            [this](int row) { m_save->setEnabled(row >= 0); });
+    buttons->addWidget(remove);
+    connect(m_files, &QListWidget::currentRowChanged, this, [this](int row) {
+        m_save->setEnabled(row >= 0);
+        QListWidgetItem *item = row >= 0 ? m_files->item(row) : nullptr;
+        m_remove->setEnabled(item && item->data(documentLevelRole).toBool());
+    });
     connect(m_files, &QListWidget::itemDoubleClicked, this,
             [this](QListWidgetItem *item) { Q_EMIT saveRequested(m_files->row(item)); });
     pageLayout->addLayout(buttons);
@@ -146,7 +185,13 @@ void AttachmentsPanel::rebuild()
         if (!file.mimeType.isEmpty())
             label += QStringLiteral("  ·  ") + file.mimeType;
         auto *item = new QListWidgetItem(label, m_files);
-        item->setToolTip(label);
+        item->setData(nameRole, file.name);
+        // Document-level files live in the name tree; annotation attachments
+        // belong to their annotation and removeEmbeddedFile cannot reach them.
+        item->setData(documentLevelRole, file.nameTreeIndex >= 0);
+        item->setToolTip(file.nameTreeIndex >= 0
+                             ? label
+                             : tr("%1\nAttached to page %2").arg(label).arg(file.pageIndex + 1));
     }
 
     qint64 totalSize = 0;

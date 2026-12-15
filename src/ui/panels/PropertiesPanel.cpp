@@ -7,8 +7,14 @@
 
 #include <QApplication>
 #include <QButtonGroup>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QClipboard>
 #include <QColorDialog>
+#include <QDir>
+#include <QFileDialog>
 #include <QFileInfo>
 #include <QDoubleSpinBox>
 #include <QFormLayout>
@@ -16,6 +22,8 @@
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QListWidget>
+#include <QMessageBox>
 #include <QLineEdit>
 #include <QLocale>
 #include <QPainter>
@@ -28,6 +36,9 @@
 #include <QStyle>
 #include <QToolButton>
 #include <QVBoxLayout>
+#include <QXmlStreamReader>
+
+#include <algorithm>
 
 namespace sweet::ui {
 namespace {
@@ -301,6 +312,120 @@ PropertiesPanel::PropertiesPanel(QWidget *parent)
         }
     });
     fileColumn->addWidget(copyPath);
+
+    fileColumn->addWidget(sectionLabel(tr("Contents"), fileBody));
+    auto *contentsHint = new QLabel(
+        tr("A preflight look inside the file: fonts, images, comments, forms and anything "
+           "that runs when the file opens."),
+        fileBody);
+    contentsHint->setObjectName(QStringLiteral("InspectorHint"));
+    contentsHint->setWordWrap(true);
+    fileColumn->addWidget(contentsHint);
+    m_inspect = new QPushButton(tr("Inspect contents"), fileBody);
+    m_inspect->setIcon(icon(QStringLiteral("stats")));
+    m_inspect->setAccessibleName(tr("Inspect document contents"));
+    connect(m_inspect, &QPushButton::clicked, this, &PropertiesPanel::inspectContents);
+    fileColumn->addWidget(m_inspect);
+    auto *statsForm = makeForm();
+    fileColumn->addLayout(statsForm);
+    m_statAnnotations = addValue(statsForm, fileBody, tr("Comments"));
+    m_statForms = addValue(statsForm, fileBody, tr("Form fields"));
+    m_statFiles = addValue(statsForm, fileBody, tr("Attachments"));
+    m_statLayers = addValue(statsForm, fileBody, tr("Layers"));
+    m_statImages = addValue(statsForm, fileBody, tr("Images"));
+    m_statFonts = addValue(statsForm, fileBody, tr("Fonts"));
+    m_statSizes = addValue(statsForm, fileBody, tr("Page sizes"));
+    m_statOutline = addValue(statsForm, fileBody, tr("Bookmarks"));
+    m_statJavaScript = addValue(statsForm, fileBody, tr("Scripts"));
+    m_statStatus = new QLabel(fileBody);
+    m_statStatus->setObjectName(QStringLiteral("PropStatus"));
+    m_statStatus->setWordWrap(true);
+    fileColumn->addWidget(m_statStatus);
+
+    fileColumn->addWidget(sectionLabel(tr("Opening view"), fileBody));
+    auto *prefsHint = new QLabel(
+        tr("How this PDF asks viewers to open it. Saved in the file; applies next time "
+           "it is opened, here or anywhere else."),
+        fileBody);
+    prefsHint->setObjectName(QStringLiteral("InspectorHint"));
+    prefsHint->setWordWrap(true);
+    fileColumn->addWidget(prefsHint);
+    m_viewerPrefs = new QWidget(fileBody);
+    auto *prefsColumn = new QVBoxLayout(m_viewerPrefs);
+    prefsColumn->setContentsMargins(0, 0, 0, 0);
+    prefsColumn->setSpacing(6);
+    auto *prefsForm = makeForm();
+    prefsColumn->addLayout(prefsForm);
+    const auto addCombo = [this, prefsForm](const QString &caption,
+                                            const QStringList &names) {
+        auto *label = new QLabel(caption, m_viewerPrefs);
+        label->setObjectName(QStringLiteral("FieldCaption"));
+        auto *combo = new QComboBox(m_viewerPrefs);
+        combo->setAccessibleName(caption);
+        for (int index = 0; index < names.size(); ++index)
+            combo->addItem(names.at(index), index);
+        prefsForm->addRow(label, combo);
+        return combo;
+    };
+    m_prefPageMode = addCombo(tr("Side panel"),
+                              { tr("None"), tr("Bookmarks"), tr("Page thumbnails"),
+                                tr("Full screen"), tr("Layers"), tr("Attachments") });
+    m_prefPageLayout = addCombo(tr("Page layout"),
+                                { tr("Single page"), tr("Continuous"), tr("Two columns, odd left"),
+                                  tr("Two columns, odd right"), tr("Two pages, odd left"),
+                                  tr("Two pages, odd right") });
+    const auto addCheck = [this, prefsColumn](const QString &text) {
+        auto *box = new QCheckBox(text, m_viewerPrefs);
+        prefsColumn->addWidget(box);
+        return box;
+    };
+    m_prefDocTitle = addCheck(tr("Show document title instead of file name"));
+    m_prefHideToolbar = addCheck(tr("Hide toolbars when opened"));
+    m_prefHideMenuBar = addCheck(tr("Hide menu bar when opened"));
+    m_prefFitWindow = addCheck(tr("Fit window to first page"));
+    m_prefCenterWindow = addCheck(tr("Centre window on screen"));
+    m_prefApply = new QPushButton(tr("Apply opening view"), m_viewerPrefs);
+    m_prefApply->setIcon(icon(QStringLiteral("check")));
+    connect(m_prefApply, &QPushButton::clicked, this,
+            &PropertiesPanel::applyViewerPreferences);
+    prefsColumn->addWidget(m_prefApply);
+    fileColumn->addWidget(m_viewerPrefs);
+    m_prefStatus = new QLabel(fileBody);
+    m_prefStatus->setObjectName(QStringLiteral("PropStatus"));
+    m_prefStatus->setWordWrap(true);
+    fileColumn->addWidget(m_prefStatus);
+
+    fileColumn->addWidget(sectionLabel(tr("XMP metadata"), fileBody));
+    m_xmpState = new QLabel(fileBody);
+    m_xmpState->setObjectName(QStringLiteral("InspectorHint"));
+    m_xmpState->setWordWrap(true);
+    fileColumn->addWidget(m_xmpState);
+    auto *xmpButtons = new QHBoxLayout;
+    m_xmpEdit = new QPushButton(tr("View / edit XMP…"), fileBody);
+    m_xmpEdit->setIcon(icon(QStringLiteral("edit-text")));
+    connect(m_xmpEdit, &QPushButton::clicked, this, &PropertiesPanel::editXmp);
+    xmpButtons->addWidget(m_xmpEdit);
+    m_xmpRemove = new QPushButton(tr("Remove XMP"), fileBody);
+    m_xmpRemove->setIcon(icon(QStringLiteral("trash")));
+    connect(m_xmpRemove, &QPushButton::clicked, this, [this] {
+        if (!m_session || !m_session->document() || !m_session->document()->isPdf())
+            return;
+        const auto answer = QMessageBox::question(
+            this, tr("Remove XMP metadata"),
+            tr("Remove the XMP metadata packet from this PDF? Title, author and the other "
+               "description fields stay. You can undo this."),
+            QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+        if (answer != QMessageBox::Yes)
+            return;
+        QString error;
+        const bool ok = m_session->applyStructuralEdit(
+            tr("Remove XMP metadata"),
+            [](core::PdfDocument &document) { document.setXmpMetadata({}); }, &error);
+        m_prefStatus->setText(ok ? tr("XMP metadata removed.") : error);
+        refresh();
+    });
+    xmpButtons->addWidget(m_xmpRemove);
+    fileColumn->addLayout(xmpButtons);
     fileColumn->addStretch(1);
     m_panes->addWidget(scrolling(fileBody, m_panes));
 
@@ -328,6 +453,47 @@ PropertiesPanel::PropertiesPanel(QWidget *parent)
     pageHint->setObjectName(QStringLiteral("InspectorHint"));
     pageHint->setWordWrap(true);
     pageColumn->addWidget(pageHint);
+
+    pageColumn->addWidget(sectionLabel(tr("Images on this page"), pageBody));
+    auto *imagesHint = new QLabel(
+        tr("Pictures embedded in this page, at the size stored in the file. "
+           "Save one out as a PNG."),
+        pageBody);
+    imagesHint->setObjectName(QStringLiteral("InspectorHint"));
+    imagesHint->setWordWrap(true);
+    pageColumn->addWidget(imagesHint);
+    m_imagesLoad = new QPushButton(tr("Show images"), pageBody);
+    m_imagesLoad->setIcon(icon(QStringLiteral("image")));
+    m_imagesLoad->setAccessibleName(tr("Show images on this page"));
+    connect(m_imagesLoad, &QPushButton::clicked, this, &PropertiesPanel::loadPageImages);
+    pageColumn->addWidget(m_imagesLoad);
+    m_images = new QListWidget(pageBody);
+    m_images->setAccessibleName(tr("Images on this page"));
+    m_images->setIconSize(QSize(48, 48));
+    m_images->setMinimumHeight(120);
+    m_images->setVisible(false);
+    pageColumn->addWidget(m_images);
+    auto *imageButtons = new QHBoxLayout;
+    m_imageSave = new QPushButton(tr("Save image…"), pageBody);
+    m_imageSave->setIcon(icon(QStringLiteral("download")));
+    m_imageSave->setEnabled(false);
+    connect(m_imageSave, &QPushButton::clicked, this, [this] { savePageImage(false); });
+    imageButtons->addWidget(m_imageSave);
+    m_imagesSaveAll = new QPushButton(tr("Save all…"), pageBody);
+    m_imagesSaveAll->setIcon(icon(QStringLiteral("download")));
+    m_imagesSaveAll->setEnabled(false);
+    connect(m_imagesSaveAll, &QPushButton::clicked, this, [this] { savePageImage(true); });
+    imageButtons->addWidget(m_imagesSaveAll);
+    pageColumn->addLayout(imageButtons);
+    connect(m_images, &QListWidget::currentRowChanged, this, [this](int row) {
+        const bool usable = row >= 0 && row < m_pageImages.size()
+            && !m_pageImages.at(row).image.isNull();
+        m_imageSave->setEnabled(usable);
+    });
+    m_imagesStatus = new QLabel(pageBody);
+    m_imagesStatus->setObjectName(QStringLiteral("PropStatus"));
+    m_imagesStatus->setWordWrap(true);
+    pageColumn->addWidget(m_imagesStatus);
     pageColumn->addStretch(1);
     m_panes->addWidget(scrolling(pageBody, m_panes));
 
@@ -418,6 +584,8 @@ PropertiesPanel::PropertiesPanel(QWidget *parent)
     auto *borderForm = makeForm();
     selColumn->addLayout(borderForm);
     m_selBorder = addValue(borderForm, m_selectionBody, tr("Border"));
+    m_selPrint = addValue(borderForm, m_selectionBody, tr("Printing"));
+    m_selHidden = addValue(borderForm, m_selectionBody, tr("Visibility"));
 
     auto *placeCaption = new QLabel(tr("POSITION (PT)"), m_selectionBody);
     placeCaption->setObjectName(QStringLiteral("SectionLabel"));
@@ -629,6 +797,231 @@ void PropertiesPanel::commitSelection()
     }
 }
 
+void PropertiesPanel::inspectContents()
+{
+    const auto document = m_session ? m_session->document() : nullptr;
+    if (!document)
+        return;
+    // stats() loads every page to count fonts, images and annotations, so it
+    // runs only when asked rather than on every refresh.
+    const core::DocumentStats stats = document->stats();
+    m_statsDocument = document.get();
+    setValue(m_statAnnotations, QString::number(stats.annotationCount));
+    setValue(m_statForms, QString::number(stats.formFieldCount));
+    setValue(m_statFiles, QString::number(stats.embeddedFileCount));
+    setValue(m_statLayers, QString::number(stats.layerCount));
+    setValue(m_statImages, QString::number(stats.imageCount));
+    if (stats.fonts.isEmpty()) {
+        setValue(m_statFonts, tr("None found"));
+        m_statFonts->setToolTip(QString());
+    } else {
+        setValue(m_statFonts, tr("%n font(s): %1", nullptr, stats.fonts.size())
+                                  .arg(stats.fonts.join(QStringLiteral(", "))));
+        m_statFonts->setToolTip(stats.fonts.join(QLatin1Char('\n')));
+    }
+    QStringList sizes;
+    for (const QSizeF &size : stats.pageSizes)
+        sizes.append(tr("%1 (%2)").arg(paperName(size), millimetres(size)));
+    setValue(m_statSizes,
+             sizes.isEmpty() ? QStringLiteral("—") : sizes.join(QStringLiteral("; ")));
+    setValue(m_statOutline, stats.hasOutline ? tr("Yes") : tr("No"));
+    setValue(m_statJavaScript,
+             stats.hasJavaScript ? tr("JavaScript or an open action is present") : tr("None"));
+    m_statStatus->setText(document->isPdf()
+                              ? tr("Counted just now. Inspect again after editing.")
+                              : tr("This format is read-only, so only page sizes are counted."));
+}
+
+void PropertiesPanel::applyViewerPreferences()
+{
+    if (!m_session || !m_session->document() || !m_session->document()->isPdf())
+        return;
+    core::ViewerPreferences preferences;
+    preferences.pageMode =
+        static_cast<core::ViewerPreferences::PageMode>(m_prefPageMode->currentData().toInt());
+    preferences.pageLayout = static_cast<core::ViewerPreferences::PageLayout>(
+        m_prefPageLayout->currentData().toInt());
+    preferences.displayDocTitle = m_prefDocTitle->isChecked();
+    preferences.hideToolbar = m_prefHideToolbar->isChecked();
+    preferences.hideMenuBar = m_prefHideMenuBar->isChecked();
+    preferences.fitWindow = m_prefFitWindow->isChecked();
+    preferences.centerWindow = m_prefCenterWindow->isChecked();
+    const core::ViewerPreferences current = m_session->document()->viewerPreferences();
+    if (preferences.pageMode == current.pageMode && preferences.pageLayout == current.pageLayout
+        && preferences.displayDocTitle == current.displayDocTitle
+        && preferences.hideToolbar == current.hideToolbar
+        && preferences.hideMenuBar == current.hideMenuBar
+        && preferences.fitWindow == current.fitWindow
+        && preferences.centerWindow == current.centerWindow) {
+        m_prefStatus->setText(tr("Opening view is already set that way."));
+        return;
+    }
+    QString error;
+    const bool ok = m_session->applyStructuralEdit(
+        tr("Change opening view"),
+        [preferences](core::PdfDocument &document) {
+            document.setViewerPreferences(preferences);
+        },
+        &error);
+    m_prefStatus->setText(ok ? tr("Opening view saved in the file. It applies next time the "
+                                  "PDF is opened.")
+                             : error);
+    refresh();
+}
+
+void PropertiesPanel::editXmp()
+{
+    if (!m_session || !m_session->document() || !m_session->document()->isPdf())
+        return;
+    const QByteArray current = m_session->document()->xmpMetadata();
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("XMP metadata"));
+    dialog.resize(560, 440);
+    auto *column = new QVBoxLayout(&dialog);
+    auto *hint = new QLabel(
+        tr("The XMP packet stored in this PDF, as XML. Editing it by hand is for fixing "
+           "metadata other tools wrote; the title and author above are the friendly way. "
+           "Leave it empty to remove the packet."),
+        &dialog);
+    hint->setObjectName(QStringLiteral("InspectorHint"));
+    hint->setWordWrap(true);
+    column->addWidget(hint);
+    auto *editor = new QPlainTextEdit(&dialog);
+    editor->setAccessibleName(tr("XMP metadata XML"));
+    editor->setPlainText(QString::fromUtf8(current));
+    column->addWidget(editor, 1);
+    auto *status = new QLabel(&dialog);
+    status->setObjectName(QStringLiteral("PropStatus"));
+    status->setWordWrap(true);
+    column->addWidget(status);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel,
+                                         &dialog);
+    column->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [this, &dialog, editor, status] {
+        const QByteArray bytes = editor->toPlainText().trimmed().toUtf8();
+        if (!bytes.isEmpty()) {
+            // Refuse broken XML here rather than writing a packet no other
+            // tool can read back.
+            QXmlStreamReader reader(bytes);
+            while (!reader.atEnd())
+                reader.readNext();
+            if (reader.hasError()) {
+                status->setText(tr("That is not well-formed XML (line %1): %2")
+                                    .arg(reader.lineNumber())
+                                    .arg(reader.errorString()));
+                return;
+            }
+        }
+        QString error;
+        const bool ok = m_session->applyStructuralEdit(
+            tr("Edit XMP metadata"),
+            [bytes](core::PdfDocument &document) { document.setXmpMetadata(bytes); }, &error);
+        if (!ok) {
+            status->setText(error);
+            return;
+        }
+        dialog.accept();
+    });
+    if (dialog.exec() == QDialog::Accepted) {
+        m_prefStatus->setText(tr("XMP metadata saved in the file."));
+        refresh();
+    }
+}
+
+void PropertiesPanel::loadPageImages()
+{
+    const auto document = m_session ? m_session->document() : nullptr;
+    if (!document)
+        return;
+    const int page = m_session->currentPage();
+    // Decoding is capped: a page-sized scan is listed with its dimensions but
+    // not held in memory just to show a thumbnail.
+    m_pageImages = document->embeddedImages(page, 16'000'000);
+    m_imagesDocument = document.get();
+    m_imagesPage = page;
+    m_images->clear();
+    for (const core::EmbeddedImage &image : m_pageImages) {
+        QString label = tr("%1 × %2 px").arg(image.width).arg(image.height);
+        if (!image.colorSpace.isEmpty())
+            label += QStringLiteral(" · ") + image.colorSpace;
+        if (image.bitsPerComponent > 0)
+            label += tr(" · %1-bit").arg(image.bitsPerComponent);
+        if (image.image.isNull())
+            label += tr("\nToo large to decode here, or unreadable");
+        auto *item = new QListWidgetItem(label, m_images);
+        if (!image.image.isNull()) {
+            const QPixmap thumb = QPixmap::fromImage(
+                image.image.scaled(48, 48, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+            item->setIcon(QIcon(thumb));
+        }
+        item->setToolTip(label);
+    }
+    m_images->setVisible(!m_pageImages.isEmpty());
+    m_imagesSaveAll->setEnabled(
+        std::any_of(m_pageImages.cbegin(), m_pageImages.cend(),
+                    [](const core::EmbeddedImage &image) { return !image.image.isNull(); }));
+    m_imageSave->setEnabled(false);
+    m_imagesStatus->setText(m_pageImages.isEmpty()
+                                ? tr("No embedded images on page %1.").arg(page + 1)
+                                : tr("%n image(s) on page %1.", nullptr, m_pageImages.size())
+                                      .arg(page + 1));
+}
+
+void PropertiesPanel::savePageImage(bool all)
+{
+    if (m_pageImages.isEmpty())
+        return;
+    const int page = m_imagesPage + 1;
+    if (!all) {
+        const int row = m_images->currentRow();
+        if (row < 0 || row >= m_pageImages.size() || m_pageImages.at(row).image.isNull()) {
+            m_imagesStatus->setText(tr("Select an image first."));
+            return;
+        }
+        const QString suggested = tr("page-%1-image-%2.png").arg(page).arg(row + 1);
+        const QString path = QFileDialog::getSaveFileName(this, tr("Save image"), suggested,
+                                                          tr("PNG images (*.png)"));
+        if (path.isEmpty())
+            return;
+        m_imagesStatus->setText(m_pageImages.at(row).image.save(path, "PNG")
+                                    ? tr("Saved %1.").arg(QFileInfo(path).fileName())
+                                    : tr("Could not write %1.").arg(QFileInfo(path).fileName()));
+        return;
+    }
+    const QString folder = QFileDialog::getExistingDirectory(this, tr("Save all images to"));
+    if (folder.isEmpty())
+        return;
+    int written = 0;
+    int skipped = 0;
+    for (int index = 0; index < m_pageImages.size(); ++index) {
+        const core::EmbeddedImage &image = m_pageImages.at(index);
+        if (image.image.isNull()) {
+            ++skipped;
+            continue;
+        }
+        QString path = QDir(folder).filePath(
+            tr("page-%1-image-%2.png").arg(page).arg(index + 1));
+        // Never overwrite quietly: a second export gets its own names.
+        int suffix = 2;
+        while (QFileInfo::exists(path)) {
+            path = QDir(folder).filePath(
+                tr("page-%1-image-%2-%3.png").arg(page).arg(index + 1).arg(suffix++));
+        }
+        if (image.image.save(path, "PNG"))
+            ++written;
+        else
+            ++skipped;
+    }
+    m_imagesStatus->setText(skipped == 0
+                                ? tr("Saved %n image(s).", nullptr, written)
+                                : tr("Saved %1 image(s); %2 could not be written.")
+                                      .arg(written)
+                                      .arg(skipped));
+}
+
+
 void PropertiesPanel::refresh()
 {
     const auto document = m_session ? m_session->document() : nullptr;
@@ -648,6 +1041,29 @@ void PropertiesPanel::refresh()
             editor->clear();
             editor->setEnabled(false);
         }
+        for (QLabel *field : { m_statAnnotations, m_statForms, m_statFiles, m_statLayers,
+                               m_statImages, m_statFonts, m_statSizes, m_statOutline,
+                               m_statJavaScript }) {
+            setValue(field, QStringLiteral("—"));
+        }
+        m_statStatus->clear();
+        m_statsDocument = nullptr;
+        m_inspect->setEnabled(false);
+        m_prefsDocument = nullptr;
+        m_xmpDocument = nullptr;
+        m_viewerPrefs->setEnabled(false);
+        m_xmpState->setText(tr("Open a PDF to see its XMP metadata."));
+        m_xmpEdit->setEnabled(false);
+        m_xmpRemove->setEnabled(false);
+        m_pageImages.clear();
+        m_images->clear();
+        m_images->setVisible(false);
+        m_imagesDocument = nullptr;
+        m_imagesPage = -1;
+        m_imagesLoad->setEnabled(false);
+        m_imageSave->setEnabled(false);
+        m_imagesSaveAll->setEnabled(false);
+        m_imagesStatus->clear();
         m_selectionEmpty->setVisible(true);
         m_selectionBody->setVisible(false);
         m_shownObject = 0;
@@ -683,6 +1099,58 @@ void PropertiesPanel::refresh()
     setEditor(m_keywords, info.keywords);
     if (!pdf)
         m_metaStatus->setText(tr("This format can be read. Description is stored only in a PDF."));
+
+    m_inspect->setEnabled(true);
+    if (m_statsDocument != document.get()) {
+        // Counts from another document (or before an edit reopened it) would
+        // be wrong, so say so instead of showing stale numbers.
+        if (m_statsDocument != nullptr)
+            m_statStatus->setText(tr("The document changed. Inspect again for fresh counts."));
+        m_statsDocument = nullptr;
+    }
+    m_viewerPrefs->setEnabled(pdf);
+    // Populate only for a new document object: refresh also runs on page
+    // changes, and must not wipe choices the user has not applied yet. An
+    // edit reopens the document, so applying gets fresh values back.
+    if (pdf && m_prefsDocument != document.get()) {
+        m_prefsDocument = document.get();
+        const core::ViewerPreferences preferences = document->viewerPreferences();
+        const QSignalBlocker blockMode(m_prefPageMode);
+        const QSignalBlocker blockLayout(m_prefPageLayout);
+        m_prefPageMode->setCurrentIndex(
+            m_prefPageMode->findData(static_cast<int>(preferences.pageMode)));
+        m_prefPageLayout->setCurrentIndex(
+            m_prefPageLayout->findData(static_cast<int>(preferences.pageLayout)));
+        m_prefDocTitle->setChecked(preferences.displayDocTitle);
+        m_prefHideToolbar->setChecked(preferences.hideToolbar);
+        m_prefHideMenuBar->setChecked(preferences.hideMenuBar);
+        m_prefFitWindow->setChecked(preferences.fitWindow);
+        m_prefCenterWindow->setChecked(preferences.centerWindow);
+    }
+    if (m_xmpDocument != document.get()) {
+        m_xmpDocument = document.get();
+        const QByteArray xmp = pdf ? document->xmpMetadata() : QByteArray();
+        m_xmpState->setText(!pdf ? tr("XMP metadata is stored only in a PDF.")
+                                 : xmp.isEmpty()
+                                     ? tr("This PDF has no XMP metadata packet.")
+                                     : tr("This PDF carries an XMP packet (%1).")
+                                           .arg(QLocale::system().formattedDataSize(xmp.size())));
+        m_xmpRemove->setEnabled(pdf && !xmp.isEmpty());
+    }
+    m_xmpEdit->setEnabled(pdf);
+    m_imagesLoad->setEnabled(true);
+    if (m_imagesDocument != document.get()
+        || m_imagesPage != m_session->currentPage()) {
+        if (!m_pageImages.isEmpty())
+            m_imagesStatus->setText(tr("Page changed. Show images again for this page."));
+        m_pageImages.clear();
+        m_images->clear();
+        m_images->setVisible(false);
+        m_imageSave->setEnabled(false);
+        m_imagesSaveAll->setEnabled(false);
+        m_imagesDocument = nullptr;
+        m_imagesPage = -1;
+    }
 
     setValue(m_encryption, document->isEncrypted() ? tr("Password protected") : tr("None"));
     const core::DocumentPermissions &allowed = document->permissions();
@@ -735,6 +1203,11 @@ void PropertiesPanel::refresh()
         detail = tr("Line");
     setValue(m_selExtra, detail);
     setValue(m_selBorder, tr("%1 pt").arg(selected.borderWidth, 0, 'f', 1));
+    // Read-only here: core can create annotations with these flags but has no
+    // undoable way to change them on an existing one yet.
+    setValue(m_selPrint, selected.print ? tr("Printed with the page") : tr("Not printed"));
+    setValue(m_selHidden, selected.hidden ? tr("Hidden on screen and in print")
+                                          : tr("Shown on screen"));
     if (!m_selX->hasFocus() && !m_selY->hasFocus() && !m_selW->hasFocus() && !m_selH->hasFocus()) {
         const QSignalBlocker blockX(m_selX);
         const QSignalBlocker blockY(m_selY);

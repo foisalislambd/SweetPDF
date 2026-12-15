@@ -317,6 +317,43 @@ const QHash<QString, QString> &bodies()
         { QStringLiteral("align-justify"),
           QStringLiteral("<path d='M4 6.6h16'/><path d='M4 12h16'/><path d='M4 17.4h16'/>") },
 
+        // -- Wave-2 features -------------------------------------------------
+        { QStringLiteral("svg"),
+          QStringLiteral("<path d='M6.4 3.6h7.2l4 4v12.8H6.4Z' fill='@F'/>"
+                         "<path d='M13.6 3.6v4h4'/>"
+                         "<path d='M8.6 16.8c2.4-4.8 4.8-4.8 7.2 0'/>"
+                         "<circle cx='8.6' cy='16.8' r='1'/>"
+                         "<circle cx='15.8' cy='16.8' r='1'/>") },
+        { QStringLiteral("image"),
+          QStringLiteral("<rect x='3.6' y='5' width='16.8' height='14' rx='1.8' fill='@F'/>"
+                         "<path d='M3.6 16.2 8.4 11.4l3.6 3.6 2.6-2.6 5.8 5.8'/>"
+                         "<circle cx='8.2' cy='9' r='1.3'/>") },
+        { QStringLiteral("reverse-pages"),
+          QStringLiteral("<path d='M7 4.6v11.8'/><path d='M4 13.4 7 16.4l3-3'/>"
+                         "<path d='M17 19.4V7.6'/><path d='M14 10.6 17 7.6l3 3'/>") },
+        { QStringLiteral("remove-all"),
+          QStringLiteral("<path d='M4.6 7.2h12'/><path d='M9 7.2V4.8h4.2v2.4'/>"
+                         "<path d='M6.2 7.2 7.2 19.8h7.8L16 7.2'/>"
+                         "<path d='M17.6 12.6 20.8 15.8'/><path d='M20.8 12.6 17.6 15.8'/>") },
+        { QStringLiteral("polygon"),
+          QStringLiteral("<path d='M12 3.8 20 9.6 17 19.4H7L4 9.6Z' fill='@F'/>"
+                         "<circle cx='12' cy='3.8' r='1'/><circle cx='20' cy='9.6' r='1'/>"
+                         "<circle cx='4' cy='9.6' r='1'/>") },
+        { QStringLiteral("polyline"),
+          QStringLiteral("<path d='M4 18.4 9 7.4l4.4 6.2L20 5.6'/>"
+                         "<circle cx='4' cy='18.4' r='1.2'/><circle cx='9' cy='7.4' r='1.2'/>"
+                         "<circle cx='13.4' cy='13.6' r='1.2'/>"
+                         "<circle cx='20' cy='5.6' r='1.2'/>") },
+        { QStringLiteral("stats"),
+          QStringLiteral("<path d='M4.6 4v15.4h15.4'/>"
+                         "<path d='M8.6 16.4v-4.8'/><path d='M12.6 16.4V8.6'/>"
+                         "<path d='M16.6 16.4v-7'/><path d='M20 16.4V6.2'/>") },
+        { QStringLiteral("eye-off"),
+          QStringLiteral("<path d='M4 4l16 16'/>"
+                         "<path d='M9.9 6.2A9.6 9.6 0 0 1 12 6c5 0 8.4 4 9.4 6a13.4 13.4 0 0 1-3.3 3.9'/>"
+                         "<path d='M6.2 8A12.8 12.8 0 0 0 2.6 12C3.6 14 7 18 12 18c1 0 2-.2 2.8-.4'/>"
+                         "<path d='M9.6 9.8a2.8 2.8 0 0 0 4 4'/>") },
+
         // -- Generic -------------------------------------------------------
         { QStringLiteral("plus"), QStringLiteral("<path d='M12 5v14'/><path d='M5 12h14'/>") },
         { QStringLiteral("minus"), QStringLiteral("<path d='M5 12h14'/>") },

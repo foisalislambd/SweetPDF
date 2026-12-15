@@ -16,18 +16,6 @@
 namespace sweet::ui {
 namespace {
 
-QPixmap pageShot(const sweet::core::PdfDocument &document, int pageIndex, int width)
-{
-    auto page = document.page(pageIndex);
-    if (!page)
-        return {};
-    const QSizeF points = page->sizePoints();
-    if (points.width() < 1)
-        return {};
-    const qreal scale = width / points.width();
-    return QPixmap::fromImage(page->render(scale));
-}
-
 QString pageWords(const sweet::core::PdfDocument &document, int pageIndex)
 {
     auto page = document.page(pageIndex);
@@ -96,10 +84,65 @@ CompareDialog::CompareDialog(const std::shared_ptr<sweet::core::PdfDocument> &le
     m_status->setWordWrap(true);
     column->addWidget(m_status);
 
+    m_leftQueue = std::make_unique<sweet::core::RenderQueue>();
+    m_leftQueue->setDocument(m_left);
+    m_rightQueue = std::make_unique<sweet::core::RenderQueue>();
+    const auto onRendered = [this](bool leftSide, const sweet::core::RenderKey &key,
+                                   const QImage &image) {
+        const auto &wanted = leftSide ? m_leftKey : m_rightKey;
+        if (!wanted || *wanted != key || image.isNull())
+            return; // A page the user has already flipped past.
+        (leftSide ? m_leftView : m_rightView)->setPixmap(QPixmap::fromImage(image));
+    };
+    connect(m_leftQueue.get(), &sweet::core::RenderQueue::rendered, this,
+            [onRendered](const sweet::core::RenderKey &key, const QImage &image) {
+                onRendered(true, key, image);
+            });
+    connect(m_rightQueue.get(), &sweet::core::RenderQueue::rendered, this,
+            [onRendered](const sweet::core::RenderKey &key, const QImage &image) {
+                onRendered(false, key, image);
+            });
+    const auto onFailed = [this](int pageIndex, const QString &message) {
+        m_status->setText(tr("Page %1 could not be rendered: %2").arg(pageIndex + 1).arg(message));
+    };
+    connect(m_leftQueue.get(), &sweet::core::RenderQueue::renderFailed, this, onFailed);
+    connect(m_rightQueue.get(), &sweet::core::RenderQueue::renderFailed, this, onFailed);
+
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
     column->addWidget(buttons);
     render();
+}
+
+CompareDialog::~CompareDialog() = default;
+
+void CompareDialog::showPage(bool leftSide, int index, int width)
+{
+    const auto &document = leftSide ? m_left : m_right;
+    QLabel *view = leftSide ? m_leftView : m_rightView;
+    auto &queue = leftSide ? m_leftQueue : m_rightQueue;
+    auto &wanted = leftSide ? m_leftKey : m_rightKey;
+    if (!document || index >= document->pageCount()) {
+        wanted.reset();
+        view->setPixmap({});
+        view->setText(leftSide ? tr("This document has no page %1.").arg(index + 1)
+                               : tr("The other document ends before this page."));
+        return;
+    }
+    const QSizeF points = document->pageSizePoints(index);
+    if (points.width() < 1) {
+        wanted.reset();
+        view->setText(tr("This page has no size to render."));
+        return;
+    }
+    const qreal scale = width / points.width();
+    wanted = sweet::core::RenderKey::make(index, scale, 0);
+    const QImage image = queue->request(index, scale, 0,
+                                        sweet::core::RenderPriority::Visible);
+    if (!image.isNull())
+        view->setPixmap(QPixmap::fromImage(image));
+    // Otherwise the previous page stays up until rendered() arrives, so
+    // flipping pages does not flash blank.
 }
 
 void CompareDialog::chooseOther()
@@ -119,6 +162,8 @@ void CompareDialog::chooseOther()
                 return;
         }
         m_right = sweet::core::PdfDocument::open(path, password);
+        m_rightQueue->setDocument(m_right);
+        m_rightKey.reset();
     } catch (const std::exception &failure) {
         m_status->setText(QString::fromUtf8(failure.what()));
         m_right.reset();
@@ -139,21 +184,13 @@ void CompareDialog::render()
     if (m_right)
         m_rightName->setText(QFileInfo(m_right->filePath()).fileName());
     const int shotWidth = qBound(240, m_leftView->width(), 720);
-    if (m_left && index < m_left->pageCount())
-        m_leftView->setPixmap(pageShot(*m_left, index, shotWidth));
-    else
-        m_leftView->setText(tr("This document has no page %1.").arg(index + 1));
+    showPage(true, index, shotWidth);
 
     if (!m_right) {
         m_status->setText(tr("The left page is the document you have open."));
         return;
     }
-    if (index < m_right->pageCount())
-        m_rightView->setPixmap(pageShot(*m_right, index, shotWidth));
-    else {
-        m_rightView->setPixmap({});
-        m_rightView->setText(tr("The other document ends before this page."));
-    }
+    showPage(false, index, shotWidth);
 
     const bool leftHas = m_left && index < m_left->pageCount();
     const bool rightHas = index < m_right->pageCount();
