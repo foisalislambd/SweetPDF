@@ -33,6 +33,7 @@ class PageView : public QGraphicsView
 
 public:
     explicit PageView(sweet::core::DocumentSession *session, QWidget *parent = nullptr);
+    ~PageView() override { qWarning("DBG ~PageView"); }
 
     sweet::core::DocumentSession *session() const noexcept { return m_session; }
 
