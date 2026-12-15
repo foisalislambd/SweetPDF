@@ -357,13 +357,13 @@ PropertiesPanel::PropertiesPanel(QWidget *parent)
     auto *prefsForm = makeForm();
     prefsColumn->addLayout(prefsForm);
     const auto addCombo = [this, prefsForm](const QString &caption,
-                                            const QStringList &names) {
+                                            const QStringList &choices) {
         auto *label = new QLabel(caption, m_viewerPrefs);
         label->setObjectName(QStringLiteral("FieldCaption"));
         auto *combo = new QComboBox(m_viewerPrefs);
         combo->setAccessibleName(caption);
-        for (int index = 0; index < names.size(); ++index)
-            combo->addItem(names.at(index), index);
+        for (int index = 0; index < choices.size(); ++index)
+            combo->addItem(choices.at(index), index);
         prefsForm->addRow(label, combo);
         return combo;
     };
