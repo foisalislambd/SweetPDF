@@ -43,7 +43,7 @@ class MainWindow : public QMainWindow
 
 public:
     explicit MainWindow(QWidget *parent = nullptr);
-    ~MainWindow() override { qWarning("DBG ~MainWindow"); }
+    ~MainWindow() override;
 
     /// Opens `path` in a new tab, or focuses the tab that already has it.
     /// Prompts for a password when the document is encrypted.

@@ -301,7 +301,6 @@ void PageView::applyZoom()
 
 void PageView::applyTool()
 {
-    qWarning("DBG applyTool %d", int(m_session->tool()));
     // Anything half-drawn belongs to the tool that is being left behind.
     if (m_drawing || !m_strokes.isEmpty() || !m_pendingShape.isNull()) {
         const int page = m_drawPage;
@@ -597,7 +596,6 @@ std::shared_ptr<const core::PageText> PageView::textOf(int pageIndex) const
 
 void PageView::refreshOverlay(int pageIndex)
 {
-    qWarning("DBG refreshOverlay %d", pageIndex);
     if (pageIndex < 0) {
         for (const PageItem *item : m_items)
             refreshOverlay(item->pageIndex());
@@ -1049,7 +1047,6 @@ bool PageView::createStampAt(int pageIndex, const QPointF &pagePoint)
 
 void PageView::commitPendingAnnotation()
 {
-    qWarning("DBG commit tool=%d strokes=%lld", int(m_session->tool()), (long long)m_strokes.size());
     const core::Tool tool = m_session->tool();
 
     if (tool == core::Tool::Draw && !m_strokes.isEmpty()) {

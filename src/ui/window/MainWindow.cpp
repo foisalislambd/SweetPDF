@@ -2028,6 +2028,18 @@ void MainWindow::closeTab(int index)
     if (m_presenting && m_tabs->count() <= 1)
         setPresentation(false);
 
+    // The session emits modified/clean signals while it is being deleted;
+    // handlers must not walk a tab list that no longer contains it.
+    if (PageView *view = viewAt(index)) {
+        view->session()->disconnect(this);
+        view->session()->undoStack()->disconnect(this);
+        if (m_panelSession == view->session()) {
+            m_panelSession = nullptr;
+            m_sidebar->setSession(nullptr);
+            m_properties->setSession(nullptr);
+            m_toolOptions->setSession(nullptr);
+        }
+    }
     m_tabs->removeTab(index);
     page->deleteLater();
     showWelcomeIfEmpty();
@@ -2238,6 +2250,23 @@ void MainWindow::forgetRecentFile(const QString &path)
     rebuildRecentMenu();
 }
 
+MainWindow::~MainWindow()
+{
+    // Session teardown emits signals (the undo stack reports clean, the
+    // session reports unmodified) while the tab widgets are already half
+    // deleted; handlers that walk the tabs then crash on shutdown with a
+    // modified document. Disconnect everything while the window is intact.
+    for (int index = 0; index < m_tabs->count(); ++index) {
+        if (PageView *view = viewAt(index)) {
+            view->session()->disconnect(this);
+            view->session()->undoStack()->disconnect(this);
+        }
+    }
+    m_sidebar->setSession(nullptr);
+    m_properties->setSession(nullptr);
+    m_toolOptions->setSession(nullptr);
+}
+
 void MainWindow::connectSessionSignals()
 {
     auto *session = currentSession();
@@ -2258,32 +2287,32 @@ void MainWindow::connectSessionSignals()
     // had ever been current, undoing edits in background documents.
     connect(session, &core::DocumentSession::currentPageChanged, this,
             [this, session] {
-                if (session == currentSession())
+                if (session == m_panelSession)
                     updateForCurrentDocument();
             });
     connect(session, &core::DocumentSession::zoomChanged, this,
             [this, session] {
-                if (session == currentSession())
+                if (session == m_panelSession)
                     updateForCurrentDocument();
             });
     connect(session, &core::DocumentSession::toolChanged, this,
             [this, session] {
-                if (session == currentSession())
+                if (session == m_panelSession)
                     syncToolActions();
             });
     connect(session, &core::DocumentSession::layoutChanged, this,
             [this, session] {
-                if (session == currentSession())
+                if (session == m_panelSession)
                     updateForCurrentDocument();
             });
     connect(session->undoStack(), &QUndoStack::canUndoChanged, this,
             [this, session](bool can) {
-                if (session == currentSession())
+                if (session == m_panelSession)
                     action(QStringLiteral("undo"))->setEnabled(can);
             });
     connect(session->undoStack(), &QUndoStack::canRedoChanged, this,
             [this, session](bool can) {
-                if (session == currentSession())
+                if (session == m_panelSession)
                     action(QStringLiteral("redo"))->setEnabled(can);
             });
 

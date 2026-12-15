@@ -28,7 +28,6 @@ class FindBar : public QFrame
 
 public:
     explicit FindBar(sweet::core::DocumentSession *session, QWidget *parent = nullptr);
-    ~FindBar() override { qWarning("DBG ~FindBar"); }
 
     /// Shows the bar, focuses the field and seeds it with `initialText` when given.
     void activate(const QString &initialText = QString());

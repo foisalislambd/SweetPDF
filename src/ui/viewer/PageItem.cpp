@@ -111,7 +111,6 @@ QRectF PageItem::boundingRect() const
 
 void PageItem::paint(QPainter *painter, const QStyleOptionGraphicsItem *option, QWidget *widget)
 {
-    qWarning("DBG paint %d", m_pageIndex);
     const QRectF page = pageRect();
     const Palette &colors = themePalette();
     const bool isCurrent = m_session->currentPage() == m_pageIndex;
