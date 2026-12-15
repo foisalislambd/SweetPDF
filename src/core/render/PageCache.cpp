@@ -9,7 +9,8 @@ namespace {
 
 int costKilobytes(const QImage &image)
 {
-    return int(qBound<qsizetype>(1, image.sizeInBytes() / 1024, INT_MAX));
+    return int(qBound<qsizetype>(qsizetype(1), image.sizeInBytes() / 1024,
+                                 qsizetype(INT_MAX)));
 }
 
 int budgetKilobytes(int megabytes)

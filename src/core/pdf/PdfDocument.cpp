@@ -1007,7 +1007,10 @@ bool PdfDocument::replaceTextLiteral(int index, const QString &from, const QStri
     int hits = 0;
     fz_var(hit);
     fz_var(hits);
-    for (pdf_obj *stream : streams) {
+    int streamIndex = 0;
+    fz_var(streamIndex);
+    for (; streamIndex < streams.size(); ++streamIndex) {
+        pdf_obj *stream = streams.at(streamIndex);
         QByteArray bytes;
         {
             const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
@@ -1051,10 +1054,10 @@ bool PdfDocument::replaceTextLiteral(int index, const QString &from, const QStri
         const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
         fz_buffer *updated = nullptr;
         fz_var(updated);
+        const auto *hitData = reinterpret_cast<const unsigned char *>(hitBytes.constData());
+        const size_t hitSize = size_t(hitBytes.size());
         fz_try(ctx) {
-            updated = fz_new_buffer_from_copied_data(
-                ctx, reinterpret_cast<const unsigned char *>(hitBytes.constData()),
-                size_t(hitBytes.size()));
+            updated = fz_new_buffer_from_copied_data(ctx, hitData, hitSize);
             pdf_update_stream(ctx, pdf, hit, updated, 0);
         }
         fz_always(ctx)

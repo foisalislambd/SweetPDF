@@ -779,7 +779,9 @@ DocumentStats PdfDocument::stats() const
         result.hasJavaScript = pdf_dict_get(ctx, names, PDF_NAME(JavaScript)) != nullptr
             || pdf_dict_gets(ctx, root, "OpenAction") != nullptr;
 
-        for (int index = 0; index < m_pageCount; ++index) {
+        int index = 0;
+        fz_var(index);
+        for (; index < m_pageCount; ++index) {
             pdf_obj *pageObject = pdf_lookup_page_obj(ctx, m_pdf, index);
             walk.pageIndex = index;
             walkResources(ctx, m_pdf, inheritableDict(ctx, pageObject, "Resources"), walk);
