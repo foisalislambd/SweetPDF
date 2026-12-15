@@ -6,28 +6,40 @@
 #include "core/pdf/PdfAnnotations.h"
 #include "core/util/Logging.h"
 
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QSaveFile>
+#include <QTemporaryFile>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 
 namespace sweet::core {
 namespace {
 
 QString metadataValue(fz_context *ctx, fz_document *document, const char *key)
 {
-    char buffer[1024] = { 0 };
-    int written = 0;
-    fz_var(written);
-    fz_try(ctx)
-        written = fz_lookup_metadata(ctx, document, key, buffer, sizeof(buffer));
-    fz_catch(ctx)
-        written = -1;
-
-    if (written <= 0)
-        return {};
-    return QString::fromUtf8(buffer);
+    // Long titles and keyword lists exist; a fixed 1 KiB buffer silently
+    // truncated them, and a later setInfo() wrote the truncation back.
+    QByteArray buffer(1024, '\0');
+    for (;;) {
+        int written = 0;
+        fz_var(written);
+        fz_try(ctx)
+            written = fz_lookup_metadata(ctx, document, key, buffer.data(), int(buffer.size()));
+        fz_catch(ctx)
+            written = -1;
+        if (written <= 0)
+            return {};
+        if (written < buffer.size())
+            return QString::fromUtf8(buffer.constData());
+        if (buffer.size() >= 1024 * 1024)
+            return QString::fromUtf8(buffer.constData());
+        buffer.resize(buffer.size() * 4);
+    }
 }
 
 int resolveOutlinePage(fz_context *ctx, fz_document *document, fz_outline *item)
@@ -45,9 +57,14 @@ int resolveOutlinePage(fz_context *ctx, fz_document *document, fz_outline *item)
     return dest.loc.page;
 }
 
-QList<OutlineNode> convertOutline(fz_context *ctx, fz_document *document, fz_outline *first)
+QList<OutlineNode> convertOutline(fz_context *ctx, fz_document *document, fz_outline *first,
+                                  int depth = 0)
 {
     QList<OutlineNode> nodes;
+    // Outline nesting is attacker-controlled; unbounded recursion overflows
+    // the stack on a crafted file. Real outlines are nowhere near this deep.
+    if (depth > 64)
+        return nodes;
     for (fz_outline *item = first; item; item = item->next) {
         OutlineNode node;
         node.title = item->title ? QString::fromUtf8(item->title) : QString();
@@ -59,7 +76,7 @@ QList<OutlineNode> convertOutline(fz_context *ctx, fz_document *document, fz_out
             node.color = QColor(int(item->r), int(item->g), int(item->b));
         node.pageIndex = resolveOutlinePage(ctx, document, item);
         node.pageOffset = QPointF(item->x, item->y);
-        node.children = convertOutline(ctx, document, item->down);
+        node.children = convertOutline(ctx, document, item->down, depth + 1);
         nodes.append(std::move(node));
     }
     return nodes;
@@ -67,9 +84,12 @@ QList<OutlineNode> convertOutline(fz_context *ctx, fz_document *document, fz_out
 
 } // namespace
 
-PdfDocument::PdfDocument(fz_document *document, QString path)
+PdfDocument::PdfDocument(fz_document *document, QString path, QByteArray backingBytes,
+                         bool encrypted)
     : m_document(document)
+    , m_backingBytes(std::move(backingBytes))
     , m_filePath(std::move(path))
+    , m_encrypted(encrypted)
 {
     fz_context *ctx = MuContext::forThread();
     m_pdf = pdf_specifics(ctx, m_document);
@@ -79,7 +99,12 @@ PdfDocument::PdfDocument(fz_document *document, QString path)
     fz_catch(ctx)
         MuContext::raise(ctx, QStringLiteral("Could not count the pages of the document"));
 
-    m_encrypted = fz_needs_password(ctx, m_document) != 0;
+    // Encryption state is captured by the caller before authentication:
+    // fz_needs_password() reports "not yet authenticated", so asking here,
+    // after open() already supplied the password, would say "not encrypted"
+    // for a document that very much is.
+    if (!m_encrypted)
+        m_encrypted = fz_needs_password(ctx, m_document) != 0;
     m_pages.resize(m_pageCount);
 
     readPageSizes();
@@ -111,7 +136,8 @@ std::shared_ptr<PdfDocument> PdfDocument::open(const QString &path, const QStrin
     fz_catch(ctx)
         MuContext::raise(ctx, QStringLiteral("Could not open %1").arg(QFileInfo(path).fileName()));
 
-    if (fz_needs_password(ctx, document)) {
+    const bool encrypted = fz_needs_password(ctx, document) != 0;
+    if (encrypted) {
         const QByteArray utf8 = password.toUtf8();
         if (!fz_authenticate_password(ctx, document, utf8.constData())) {
             fz_drop_document(ctx, document);
@@ -119,19 +145,26 @@ std::shared_ptr<PdfDocument> PdfDocument::open(const QString &path, const QStrin
         }
     }
 
-    return adopt(document, path);
+    return adopt(document, path, {}, encrypted);
 }
 
 std::shared_ptr<PdfDocument> PdfDocument::adopt(fz_document *document, QString path,
-                                                QByteArray backingBytes)
+                                                QByteArray backingBytes, bool encrypted)
 {
-    // Cannot use make_shared: the constructor is private.
-    auto wrapped = std::shared_ptr<PdfDocument>(new PdfDocument(document, std::move(path)));
-    wrapped->m_backingBytes = std::move(backingBytes);
-    return wrapped;
+    // Cannot use make_shared: the constructor is private. The constructor
+    // reads page sizes, metadata and the outline, any of which can throw;
+    // the MuPDF document must not leak when it does.
+    try {
+        return std::shared_ptr<PdfDocument>(
+            new PdfDocument(document, std::move(path), std::move(backingBytes), encrypted));
+    } catch (...) {
+        fz_drop_document(MuContext::forThread(), document);
+        throw;
+    }
 }
 
-std::shared_ptr<PdfDocument> PdfDocument::openFromBytes(QByteArray bytes, QString displayPath)
+std::shared_ptr<PdfDocument> PdfDocument::openFromBytes(QByteArray bytes, QString displayPath,
+                                                        const QString &password)
 {
     fz_context *ctx = MuContext::forThread();
 
@@ -155,11 +188,25 @@ std::shared_ptr<PdfDocument> PdfDocument::openFromBytes(QByteArray bytes, QStrin
     fz_catch(ctx)
         MuContext::raise(ctx, QStringLiteral("Could not re-open the edited document"));
 
-    return adopt(document, std::move(displayPath), std::move(bytes));
+    // Structural-edit snapshots of an encrypted document are still encrypted;
+    // without authenticating here every such edit failed to re-open.
+    const bool encrypted = fz_needs_password(ctx, document) != 0;
+    if (encrypted) {
+        const QByteArray utf8 = password.toUtf8();
+        if (!fz_authenticate_password(ctx, document, utf8.constData())) {
+            fz_drop_document(ctx, document);
+            throw MuError(QStringLiteral("The document is password protected"));
+        }
+    }
+    return adopt(document, std::move(displayPath), std::move(bytes), encrypted);
 }
 
 std::shared_ptr<PdfDocument> PdfDocument::createEmpty(const QSizeF &pageSizePoints)
 {
+    if (!(pageSizePoints.width() >= 36.0 && pageSizePoints.width() <= 14400.0
+          && pageSizePoints.height() >= 36.0 && pageSizePoints.height() <= 14400.0))
+        throw MuError(QStringLiteral("A page must be between half an inch and 200 inches "
+                                     "on each side"));
     fz_context *ctx = MuContext::forThread();
 
     pdf_document *pdf = nullptr;
@@ -193,13 +240,17 @@ void PdfDocument::convertToGrayscale()
     options.num_comp = 1;
 
     {
-        const std::lock_guard<std::mutex> guard(m_parseMutex);
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
         fz_try(ctx) {
             for (int index = 0; index < m_pageCount; ++index)
                 pdf_recolor_page(ctx, pdf, index, &options);
         }
-        fz_catch(ctx)
+        fz_catch(ctx) {
+            // Pages before the failing one are already recolored.
+            markEdited();
+            discardPageCaches(-1);
             MuContext::raise(ctx, QStringLiteral("Could not convert the document to grayscale"));
+        }
     }
     markEdited();
     discardPageCaches(-1);
@@ -260,6 +311,9 @@ void PdfDocument::readPermissions()
 
 void PdfDocument::readInfo()
 {
+    // Callers must not hold the parse lock; metadata reads parse the file and
+    // must not race render workers doing the same.
+    const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
     fz_context *ctx = MuContext::forThread();
     m_info.title = metadataValue(ctx, m_document, FZ_META_INFO_TITLE);
     m_info.author = metadataValue(ctx, m_document, FZ_META_INFO_AUTHOR);
@@ -275,6 +329,7 @@ void PdfDocument::readInfo()
 
 void PdfDocument::readOutline()
 {
+    const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
     fz_context *ctx = MuContext::forThread();
 
     fz_outline *outline = nullptr;
@@ -339,7 +394,7 @@ pdf_write_options toWriteOptions(const SaveOptions &options)
     // An incremental save must leave existing objects, including appearances, alone.
     write.do_use_objstms = (options.garbageCollect && !options.incremental) ? 1 : 0;
     write.do_appearance = options.incremental ? 0 : 1;
-    write.compression_effort = options.compressionEffort;
+    write.compression_effort = qBound(0, options.compressionEffort, 100);
 #if SWEETPDF_MUPDF_REPRODUCIBLE
     // Keeps the producer string and file id stable, which is what makes two
     // compressions of the same document byte-identical.
@@ -406,14 +461,18 @@ QByteArray writeToBytes(fz_context *ctx, pdf_document *pdf, const pdf_write_opti
 
 void PdfDocument::ensureStructure() const
 {
-    if (m_structureChecked || !m_pdf)
+    if (!m_pdf)
         return;
-    m_structureChecked = true;
+    // Two threads editing at once must not both run the repair, and a thread
+    // must not proceed to edit while another is still repairing.
+    const std::lock_guard<std::mutex> structureGuard(m_structureMutex);
+    if (m_structureChecked)
+        return;
 
     fz_context *ctx = MuContext::forThread();
     int repaired = 0;
     {
-        const std::lock_guard<std::mutex> guard(m_parseMutex);
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
         fz_var(repaired);
         fz_try(ctx)
         {
@@ -425,12 +484,16 @@ void PdfDocument::ensureStructure() const
         }
         fz_catch(ctx)
         {
+            // Do not latch the failure: the next edit retries the check
+            // instead of proceeding forever on a known-damaged document.
             m_structureWarning = MuContext::lastError(ctx);
             qCWarning(lcPdf) << "Structure check failed:" << m_structureWarning;
             return;
         }
     }
 
+    m_structureChecked = true;
+    m_structureWarning.clear();
     m_structureRepaired = repaired != 0;
     if (m_structureRepaired) {
         qCWarning(lcPdf) << "MuPDF repaired the PDF structure before editing";
@@ -453,24 +516,31 @@ void PdfDocument::markEdited()
     m_edited = true;
 }
 
+void PdfDocument::markEditedRequiringFullRewrite()
+{
+    m_edited = true;
+    m_requiresFullRewrite = true;
+}
+
 bool PdfDocument::hasUnsavedChanges() const
 {
     if (m_edited)
         return true;
     if (!m_pdf)
         return false;
+    const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
     return pdf_has_unsaved_changes(MuContext::forThread(), m_pdf) != 0;
 }
 
 bool PdfDocument::canSaveIncrementally() const
 {
-    if (!m_pdf || m_filePath.isEmpty() || !m_backingBytes.isEmpty())
+    if (!m_pdf || m_filePath.isEmpty() || !m_backingBytes.isEmpty() || m_requiresFullRewrite)
         return false;
     if (m_encrypted)
         return false;
 
     fz_context *ctx = MuContext::forThread();
-    const std::lock_guard<std::mutex> guard(m_parseMutex);
+    const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
     int ok = 0;
     fz_var(ok);
     fz_try(ctx)
@@ -480,10 +550,27 @@ bool PdfDocument::canSaveIncrementally() const
     return ok != 0;
 }
 
+namespace {
+
+/// MuPDF's password buffers are fixed-size; a longer password would be
+/// silently truncated, so the file would not open with what the user typed.
+void checkPasswordLengths(const SaveOptions &options)
+{
+    if (options.encryption == SaveOptions::Encryption::Keep
+        || options.encryption == SaveOptions::Encryption::None)
+        return;
+    if (options.userPassword.toUtf8().size() > 127
+        || options.ownerPassword.toUtf8().size() > 127)
+        throw MuError(QStringLiteral("Passwords are limited to 127 bytes when encrypting"));
+}
+
+} // namespace
+
 QByteArray PdfDocument::toBytes(const SaveOptions &options) const
 {
+    checkPasswordLengths(options);
     pdf_document *pdf = requirePdf();
-    const std::lock_guard<std::mutex> guard(m_parseMutex);
+    const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
 
     // An incremental write only makes sense against a file; in memory there is
     // nothing to append to.
@@ -494,13 +581,20 @@ QByteArray PdfDocument::toBytes(const SaveOptions &options) const
 
 void PdfDocument::saveToFile(const QString &path, const SaveOptions &options) const
 {
+    checkPasswordLengths(options);
     pdf_document *pdf = requirePdf();
     fz_context *ctx = MuContext::forThread();
-    const std::lock_guard<std::mutex> guard(m_parseMutex);
+    const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
 
     SaveOptions effective = options;
     if (effective.incremental) {
-        if (path != m_filePath || !m_backingBytes.isEmpty() || m_encrypted) {
+        // Incremental appends keep the original bytes in the file. That is
+        // wrong after redaction/strip/deletion (the removed content would
+        // still be recoverable), impossible when encryption changes, and
+        // only meaningful over the exact file this document was opened from.
+        if (path != m_filePath || !m_backingBytes.isEmpty() || m_encrypted
+            || m_requiresFullRewrite
+            || effective.encryption != SaveOptions::Encryption::Keep) {
             effective.incremental = false;
         } else {
             int ok = 0;
@@ -515,12 +609,61 @@ void PdfDocument::saveToFile(const QString &path, const SaveOptions &options) co
     }
 
     const pdf_write_options write = toWriteOptions(effective);
-    const QByteArray nativePath = path.toUtf8();
 
+    if (!effective.incremental) {
+        // Serialise fully, then commit through QSaveFile, which writes beside
+        // the target and renames over it: a crash, power loss or full disk
+        // mid-save cannot truncate the user's only copy.
+        const QByteArray bytes = writeToBytes(ctx, pdf, write);
+        QSaveFile file(path);
+        file.setDirectWriteFallback(false);
+        if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size()
+            || !file.commit())
+            throw MuError(QStringLiteral("Could not save %1").arg(QFileInfo(path).fileName()));
+        return;
+    }
+
+    // Incremental: append to a byte-identical copy beside the target and
+    // rename it over, for the same reason. Renaming over a file MuPDF still
+    // has open can fail on Windows; only then append in place.
+    const QFileInfo target(path);
+    QTemporaryFile temporary(QDir(target.absolutePath())
+                                 .filePath(QStringLiteral(".sweetpdf-save-XXXXXX.pdf")));
+    temporary.setAutoRemove(false);
+    QString writePath = path;
+    bool viaTemporary = false;
+    if (temporary.open()) {
+        writePath = temporary.fileName();
+        temporary.close();
+        QFile::remove(writePath);
+        viaTemporary = QFile::copy(path, writePath);
+        if (!viaTemporary)
+            writePath = path;
+    }
+
+    const QByteArray nativePath = writePath.toUtf8();
     fz_try(ctx)
         pdf_save_document(ctx, pdf, nativePath.constData(), &write);
-    fz_catch(ctx)
-        MuContext::raise(ctx, QStringLiteral("Could not save %1").arg(QFileInfo(path).fileName()));
+    fz_catch(ctx) {
+        if (viaTemporary)
+            QFile::remove(writePath);
+        MuContext::raise(ctx, QStringLiteral("Could not save %1").arg(target.fileName()));
+    }
+
+    if (viaTemporary) {
+        // std::rename replaces the target atomically on POSIX. On Windows it
+        // refuses while the target exists, so fall through to appending in
+        // place with the original still untouched.
+        if (std::rename(writePath.toUtf8().constData(), path.toUtf8().constData()) != 0) {
+            QFile::remove(writePath);
+            const QByteArray directPath = path.toUtf8();
+            fz_try(ctx)
+                pdf_save_document(ctx, pdf, directPath.constData(), &write);
+            fz_catch(ctx)
+                MuContext::raise(ctx,
+                                 QStringLiteral("Could not save %1").arg(target.fileName()));
+        }
+    }
 }
 
 void PdfDocument::setInfo(const DocumentInfo &info)
@@ -528,20 +671,27 @@ void PdfDocument::setInfo(const DocumentInfo &info)
     requirePdf();
     fz_context *ctx = MuContext::forThread();
     {
-        const std::lock_guard<std::mutex> guard(m_parseMutex);
-        auto setField = [&](const char *key, const QString &value) {
-            const QByteArray utf8 = value.toUtf8();
-            fz_set_metadata(ctx, m_document, key, utf8.constData());
-        };
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
+        // Byte arrays are built before fz_try: a longjmp out of the try block
+        // would skip their destructors.
+        const QByteArray title = info.title.toUtf8();
+        const QByteArray author = info.author.toUtf8();
+        const QByteArray subject = info.subject.toUtf8();
+        const QByteArray keywords = info.keywords.toUtf8();
+        const QByteArray creator = info.creator.toUtf8();
+        const QByteArray producer = info.producer.toUtf8();
+        const QByteArray creation = info.creationDate.toUtf8();
+        const QByteArray modification = info.modificationDate.toUtf8();
         fz_try(ctx) {
-            setField(FZ_META_INFO_TITLE, info.title);
-            setField(FZ_META_INFO_AUTHOR, info.author);
-            setField(FZ_META_INFO_SUBJECT, info.subject);
-            setField(FZ_META_INFO_KEYWORDS, info.keywords);
-            setField(FZ_META_INFO_CREATOR, info.creator);
-            setField(FZ_META_INFO_PRODUCER, info.producer);
-            setField(FZ_META_INFO_CREATIONDATE, info.creationDate);
-            setField(FZ_META_INFO_MODIFICATIONDATE, info.modificationDate);
+            fz_set_metadata(ctx, m_document, FZ_META_INFO_TITLE, title.constData());
+            fz_set_metadata(ctx, m_document, FZ_META_INFO_AUTHOR, author.constData());
+            fz_set_metadata(ctx, m_document, FZ_META_INFO_SUBJECT, subject.constData());
+            fz_set_metadata(ctx, m_document, FZ_META_INFO_KEYWORDS, keywords.constData());
+            fz_set_metadata(ctx, m_document, FZ_META_INFO_CREATOR, creator.constData());
+            fz_set_metadata(ctx, m_document, FZ_META_INFO_PRODUCER, producer.constData());
+            fz_set_metadata(ctx, m_document, FZ_META_INFO_CREATIONDATE, creation.constData());
+            fz_set_metadata(ctx, m_document, FZ_META_INFO_MODIFICATIONDATE,
+                            modification.constData());
         }
         fz_catch(ctx)
             MuContext::raise(ctx, QStringLiteral("Could not update document metadata"));
@@ -556,7 +706,7 @@ int PdfDocument::pageRotation(int index) const
         return 0;
 
     fz_context *ctx = MuContext::forThread();
-    const std::lock_guard<std::mutex> guard(m_parseMutex);
+    const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
 
     int rotation = 0;
     fz_var(rotation);
@@ -576,9 +726,12 @@ void PdfDocument::setPageRotation(int index, int degrees)
         return;
 
     fz_context *ctx = MuContext::forThread();
-    const int normalised = ((degrees % 360) + 360) % 360;
+    // /Rotate is only meaningful in multiples of 90; other values are ignored
+    // by readers, so snap instead of writing a value nothing honours.
+    const int snapped = int(std::lround(degrees / 90.0)) * 90;
+    const int normalised = ((snapped % 360) + 360) % 360;
     {
-        const std::lock_guard<std::mutex> guard(m_parseMutex);
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
         fz_try(ctx) {
             pdf_obj *pageObject = pdf_lookup_page_obj(ctx, pdf, index);
             pdf_dict_put_int(ctx, pageObject, PDF_NAME(Rotate), normalised);
@@ -598,20 +751,47 @@ void PdfDocument::setPageRotation(int index, int degrees)
     updateCachedPageSize(index);
 }
 
+namespace {
+
+/// MediaBox/CropBox are inheritable: many producers put them on the Pages
+/// node, where a plain dict lookup on the page finds nothing.
+fz_rect inheritableBox(fz_context *ctx, pdf_obj *pageObject, const char *key)
+{
+    for (pdf_obj *node = pageObject; node; node = pdf_dict_gets(ctx, node, "Parent")) {
+        pdf_obj *value = pdf_dict_gets(ctx, node, key);
+        const fz_rect box = value ? pdf_to_rect(ctx, value) : fz_empty_rect;
+        if (!fz_is_empty_rect(box))
+            return box;
+    }
+    return fz_empty_rect;
+}
+
+bool validPageSize(const QSizeF &size)
+{
+    return size.width() >= 36.0 && size.width() <= 14400.0 && size.height() >= 36.0
+        && size.height() <= 14400.0;
+}
+
+} // namespace
+
 void PdfDocument::cropPage(int index, qreal left, qreal top, qreal right, qreal bottom)
 {
     pdf_document *pdf = requirePdf();
     if (index < 0 || index >= m_pageCount)
         throw MuError(QStringLiteral("That page is not in the document"));
+    if (!(left >= 0.0 && top >= 0.0 && right >= 0.0 && bottom >= 0.0))
+        throw MuError(QStringLiteral("Crop margins cannot be negative"));
 
     fz_context *ctx = MuContext::forThread();
     {
-        const std::lock_guard<std::mutex> guard(m_parseMutex);
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
         fz_try(ctx) {
             pdf_obj *pageObject = pdf_lookup_page_obj(ctx, pdf, index);
-            fz_rect box = pdf_dict_get_rect(ctx, pageObject, PDF_NAME(CropBox));
+            fz_rect box = inheritableBox(ctx, pageObject, "CropBox");
             if (fz_is_empty_rect(box))
-                box = pdf_dict_get_rect(ctx, pageObject, PDF_NAME(MediaBox));
+                box = inheritableBox(ctx, pageObject, "MediaBox");
+            if (fz_is_empty_rect(box))
+                fz_throw(ctx, FZ_ERROR_ARGUMENT, "page has no media box");
             box.x0 += float(left);
             box.x1 -= float(right);
             box.y0 += float(bottom);
@@ -657,12 +837,19 @@ QByteArray escapePdfLiteral(const QByteArray &text)
 
 void appendStreamBytes(fz_context *ctx, pdf_obj *stream, fz_buffer *into)
 {
-    fz_buffer *raw = pdf_load_stream(ctx, stream);
-    unsigned char *data = nullptr;
-    const size_t length = fz_buffer_storage(ctx, raw, &data);
-    fz_append_data(ctx, into, data, length);
-    fz_append_byte(ctx, into, '\n');
-    fz_drop_buffer(ctx, raw);
+    fz_buffer *raw = nullptr;
+    fz_var(raw);
+    fz_try(ctx) {
+        raw = pdf_load_stream(ctx, stream);
+        unsigned char *data = nullptr;
+        const size_t length = fz_buffer_storage(ctx, raw, &data);
+        fz_append_data(ctx, into, data, length);
+        fz_append_byte(ctx, into, '\n');
+    }
+    fz_always(ctx)
+        fz_drop_buffer(ctx, raw);
+    fz_catch(ctx)
+        fz_rethrow(ctx);
 }
 
 } // namespace
@@ -672,15 +859,16 @@ void PdfDocument::setPageSize(int index, const QSizeF &sizePoints)
     pdf_document *pdf = requirePdf();
     if (index < 0 || index >= m_pageCount)
         throw MuError(QStringLiteral("That page is not in the document"));
-    if (sizePoints.width() < 36.0 || sizePoints.height() < 36.0)
-        throw MuError(QStringLiteral("A page must be at least half an inch on each side"));
+    if (!validPageSize(sizePoints))
+        throw MuError(QStringLiteral("A page must be between half an inch and 200 inches "
+                                     "on each side"));
 
     fz_context *ctx = MuContext::forThread();
     {
-        const std::lock_guard<std::mutex> guard(m_parseMutex);
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
         fz_try(ctx) {
             pdf_obj *pageObject = pdf_lookup_page_obj(ctx, pdf, index);
-            fz_rect box = pdf_dict_get_rect(ctx, pageObject, PDF_NAME(MediaBox));
+            fz_rect box = inheritableBox(ctx, pageObject, "MediaBox");
             if (fz_is_empty_rect(box))
                 box = fz_make_rect(0, 0, float(sizePoints.width()), float(sizePoints.height()));
             else {
@@ -688,7 +876,9 @@ void PdfDocument::setPageSize(int index, const QSizeF &sizePoints)
                 box.y1 = box.y0 + float(sizePoints.height());
             }
             pdf_dict_put_rect(ctx, pageObject, PDF_NAME(MediaBox), box);
-            pdf_dict_put_rect(ctx, pageObject, PDF_NAME(CropBox), box);
+            // Drop any crop box, as the header promises, so the new size is
+            // the visible size.
+            pdf_dict_del(ctx, pageObject, PDF_NAME(CropBox));
         }
         fz_catch(ctx)
             MuContext::raise(ctx, QStringLiteral("Could not resize page %1").arg(index + 1));
@@ -710,6 +900,8 @@ void PdfDocument::rotatePageContent(int index, qreal degrees)
     pdf_document *pdf = requirePdf();
     if (index < 0 || index >= m_pageCount)
         throw MuError(QStringLiteral("That page is not in the document"));
+    if (!std::isfinite(degrees) || qAbs(degrees) > 360.0)
+        throw MuError(QStringLiteral("Rotation must be between -360 and 360 degrees"));
     if (qAbs(degrees) < 0.05)
         return;
 
@@ -719,16 +911,16 @@ void PdfDocument::rotatePageContent(int index, qreal degrees)
     const double sine = std::sin(radians);
 
     {
-        const std::lock_guard<std::mutex> guard(m_parseMutex);
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
         fz_buffer *wrapped = nullptr;
         pdf_obj *stream = nullptr;
         fz_var(wrapped);
         fz_var(stream);
         fz_try(ctx) {
             pdf_obj *pageObject = pdf_lookup_page_obj(ctx, pdf, index);
-            fz_rect box = pdf_dict_get_rect(ctx, pageObject, PDF_NAME(CropBox));
+            fz_rect box = inheritableBox(ctx, pageObject, "CropBox");
             if (fz_is_empty_rect(box))
-                box = pdf_dict_get_rect(ctx, pageObject, PDF_NAME(MediaBox));
+                box = inheritableBox(ctx, pageObject, "MediaBox");
             const double cx = (box.x0 + box.x1) * 0.5;
             const double cy = (box.y0 + box.y1) * 0.5;
             const double a = cosine;
@@ -773,59 +965,100 @@ bool PdfDocument::replaceTextLiteral(int index, const QString &from, const QStri
     const QByteArray needle = '(' + escapePdfLiteral(from.toUtf8()) + ')';
     const QByteArray replacement = '(' + escapePdfLiteral(to.toUtf8()) + ')';
     fz_context *ctx = MuContext::forThread();
-    bool replaced = false;
 
+    // Collect the page's content streams first. C++ containers are built
+    // outside fz_try: a longjmp would skip their destructors, and a throwing
+    // allocation inside the try block would unbalance MuPDF's error stack.
+    QList<pdf_obj *> streams;
     {
-        const std::lock_guard<std::mutex> guard(m_parseMutex);
-        // MuPDF's try block is setjmp. Mark this so a longjmp cannot clobber it.
-        fz_var(replaced);
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
+        pdf_obj *contents = nullptr;
+        int count = 0;
+        fz_var(contents);
+        fz_var(count);
         fz_try(ctx) {
             pdf_obj *pageObject = pdf_lookup_page_obj(ctx, pdf, index);
-            pdf_obj *contents = pdf_dict_get(ctx, pageObject, PDF_NAME(Contents));
-            QList<pdf_obj *> streams;
-            if (pdf_is_array(ctx, contents)) {
-                const int count = pdf_array_len(ctx, contents);
-                for (int part = 0; part < count; ++part)
-                    streams.append(pdf_array_get(ctx, contents, part));
-            } else if (contents) {
-                streams.append(contents);
-            }
-
-            pdf_obj *hit = nullptr;
-            int hits = 0;
-            for (pdf_obj *stream : streams) {
-                fz_buffer *raw = pdf_load_stream(ctx, stream);
-                unsigned char *data = nullptr;
-                const size_t length = fz_buffer_storage(ctx, raw, &data);
-                const QByteArray bytes(reinterpret_cast<const char *>(data), int(length));
-                hits += bytes.count(needle);
-                if (bytes.contains(needle))
-                    hit = stream;
-                fz_drop_buffer(ctx, raw);
-            }
-            if (hits == 1 && hit) {
-                fz_buffer *raw = pdf_load_stream(ctx, hit);
-                unsigned char *data = nullptr;
-                const size_t length = fz_buffer_storage(ctx, raw, &data);
-                QByteArray bytes(reinterpret_cast<const char *>(data), int(length));
-                fz_drop_buffer(ctx, raw);
-                bytes.replace(needle, replacement);
-
-                fz_buffer *updated = fz_new_buffer_from_copied_data(
-                    ctx, reinterpret_cast<const unsigned char *>(bytes.constData()),
-                    size_t(bytes.size()));
-                pdf_update_stream(ctx, pdf, hit, updated, 0);
-                fz_drop_buffer(ctx, updated);
-                replaced = true;
-            }
+            contents = pdf_dict_get(ctx, pageObject, PDF_NAME(Contents));
+            count = pdf_is_array(ctx, contents) ? pdf_array_len(ctx, contents) : 0;
         }
         fz_catch(ctx)
-            replaced = false;
+            return false;
+        if (count > 0) {
+            for (int part = 0; part < count; ++part) {
+                pdf_obj *stream = nullptr;
+                fz_var(stream);
+                fz_try(ctx)
+                    stream = pdf_array_get(ctx, contents, part);
+                fz_catch(ctx)
+                    return false;
+                streams.append(stream);
+            }
+        } else if (contents) {
+            streams.append(contents);
+        }
     }
 
-    if (!replaced)
+    pdf_obj *hit = nullptr;
+    QByteArray hitBytes;
+    int hits = 0;
+    for (pdf_obj *stream : streams) {
+        QByteArray bytes;
+        {
+            const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
+            fz_buffer *raw = nullptr;
+            unsigned char *copy = nullptr;
+            size_t length = 0;
+            fz_var(raw);
+            fz_var(copy);
+            fz_var(length);
+            fz_try(ctx) {
+                raw = pdf_load_stream(ctx, stream);
+                unsigned char *data = nullptr;
+                length = fz_buffer_storage(ctx, raw, &data);
+                if (data && length > 0) {
+                    copy = static_cast<unsigned char *>(fz_malloc(ctx, length));
+                    memcpy(copy, data, length);
+                }
+            }
+            fz_always(ctx)
+                fz_drop_buffer(ctx, raw);
+            fz_catch(ctx)
+                return false;
+            if (copy) {
+                bytes = QByteArray(reinterpret_cast<const char *>(copy), qsizetype(length));
+                fz_free(ctx, copy);
+            }
+        }
+        hits += int(bytes.count(needle));
+        if (bytes.contains(needle)) {
+            hit = stream;
+            hitBytes = bytes;
+        }
+        if (hits > 1)
+            return false;
+    }
+    if (hits != 1 || !hit)
         return false;
-    markEdited();
+
+    hitBytes.replace(needle, replacement);
+    {
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
+        fz_buffer *updated = nullptr;
+        fz_var(updated);
+        fz_try(ctx) {
+            updated = fz_new_buffer_from_copied_data(
+                ctx, reinterpret_cast<const unsigned char *>(hitBytes.constData()),
+                size_t(hitBytes.size()));
+            pdf_update_stream(ctx, pdf, hit, updated, 0);
+        }
+        fz_always(ctx)
+            fz_drop_buffer(ctx, updated);
+        fz_catch(ctx)
+            return false;
+    }
+
+    // The old wording must not survive in an appended incremental revision.
+    markEditedRequiringFullRewrite();
     discardPageCaches(index);
     return true;
 }
@@ -835,7 +1068,7 @@ void PdfDocument::stripHiddenData()
     pdf_document *pdf = requirePdf();
     fz_context *ctx = MuContext::forThread();
     {
-        const std::lock_guard<std::mutex> guard(m_parseMutex);
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
         fz_try(ctx) {
             pdf_obj *trailer = pdf_trailer(ctx, pdf);
             pdf_obj *info = pdf_dict_get(ctx, trailer, PDF_NAME(Info));
@@ -844,9 +1077,18 @@ void PdfDocument::stripHiddenData()
                                     PDF_NAME(Keywords), PDF_NAME(Creator), PDF_NAME(Producer) };
                 for (pdf_obj *key : keys)
                     pdf_dict_del(ctx, info, key);
+                // Dates identify when the file was made and last touched;
+                // they are hidden data too.
+                pdf_dict_dels(ctx, info, "CreationDate");
+                pdf_dict_dels(ctx, info, "ModDate");
+                pdf_dict_dels(ctx, info, "Trapped");
             }
             pdf_obj *root = pdf_dict_get(ctx, trailer, PDF_NAME(Root));
+            if (!root)
+                fz_throw(ctx, FZ_ERROR_FORMAT, "document has no catalog");
             pdf_dict_del(ctx, root, PDF_NAME(Metadata));
+            pdf_dict_dels(ctx, root, "PieceInfo");
+            pdf_dict_dels(ctx, root, "Perms");
             // OpenAction is a real catalog key, but MuPDF 1.27 (the version
             // Ubuntu 26.04 ships) does not intern it, so PDF_NAME() will not compile.
             pdf_dict_dels(ctx, root, "OpenAction");
@@ -865,7 +1107,7 @@ void PdfDocument::stripHiddenData()
         fz_catch(ctx)
             MuContext::raise(ctx, QStringLiteral("Could not strip hidden data"));
     }
-    markEdited();
+    markEditedRequiringFullRewrite();
     readInfo();
 }
 
@@ -877,23 +1119,30 @@ void PdfDocument::deletePages(QList<int> indices)
 
     std::sort(indices.begin(), indices.end());
     indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
+    indices.erase(std::remove_if(indices.begin(), indices.end(),
+                                 [this](int index) { return index < 0 || index >= m_pageCount; }),
+                  indices.end());
+    if (indices.isEmpty())
+        return;
     if (indices.size() >= m_pageCount)
         throw MuError(QStringLiteral("A document must keep at least one page"));
 
     fz_context *ctx = MuContext::forThread();
     {
-        const std::lock_guard<std::mutex> guard(m_parseMutex);
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
         fz_try(ctx) {
             // Back to front, so each removal leaves the earlier indices valid.
-            for (auto it = indices.crbegin(); it != indices.crend(); ++it) {
-                if (*it >= 0 && *it < m_pageCount)
-                    pdf_delete_page(ctx, pdf, *it);
-            }
+            for (auto it = indices.crbegin(); it != indices.crend(); ++it)
+                pdf_delete_page(ctx, pdf, *it);
         }
-        fz_catch(ctx)
+        fz_catch(ctx) {
+            // Some pages may already be gone; state must say so.
+            markEditedRequiringFullRewrite();
+            refreshStructure();
             MuContext::raise(ctx, QStringLiteral("Could not delete the selected pages"));
+        }
     }
-    markEdited();
+    markEditedRequiringFullRewrite();
     // The page tree has already shrunk. Later edits in the same call (and the
     // bounds check above, on a second call) must see the new count.
     refreshStructure();
@@ -902,11 +1151,14 @@ void PdfDocument::deletePages(QList<int> indices)
 void PdfDocument::insertBlankPage(int at, const QSizeF &sizePoints)
 {
     pdf_document *pdf = requirePdf();
+    if (!validPageSize(sizePoints))
+        throw MuError(QStringLiteral("A page must be between half an inch and 200 inches "
+                                     "on each side"));
     fz_context *ctx = MuContext::forThread();
     const int position = qBound(0, at, m_pageCount);
 
     {
-        const std::lock_guard<std::mutex> guard(m_parseMutex);
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
         pdf_obj *pageObject = nullptr;
         fz_var(pageObject);
         fz_try(ctx) {
@@ -936,7 +1188,7 @@ void PdfDocument::movePage(int from, int to)
     const int target = qBound(0, to, m_pageCount - 1);
 
     {
-        const std::lock_guard<std::mutex> guard(m_parseMutex);
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
         pdf_obj *pageObject = nullptr;
         fz_var(pageObject);
         fz_try(ctx) {
@@ -947,10 +1199,16 @@ void PdfDocument::movePage(int from, int to)
         }
         fz_always(ctx)
             pdf_drop_obj(ctx, pageObject);
-        fz_catch(ctx)
+        fz_catch(ctx) {
+            markEdited();
+            refreshStructure();
             MuContext::raise(ctx, QStringLiteral("Could not move page %1").arg(from + 1));
+        }
     }
     markEdited();
+    // Cached page sizes and page objects are indexed by position; without
+    // this the page at each index still renders the pre-move page.
+    refreshStructure();
 }
 
 void PdfDocument::reorderPages(const QList<int> &newOrder)
@@ -961,6 +1219,14 @@ void PdfDocument::reorderPages(const QList<int> &newOrder)
 
     // `current` tracks where each original page sits now, so each page is moved
     // at most once and no index goes stale.
+    {
+        QList<int> seen(m_pageCount, 0);
+        for (const int wanted : newOrder) {
+            if (wanted < 0 || wanted >= m_pageCount || seen.at(wanted))
+                throw MuError(QStringLiteral("The new page order is not a permutation"));
+            seen[wanted] = 1;
+        }
+    }
     QList<int> current(m_pageCount);
     for (int index = 0; index < m_pageCount; ++index)
         current[index] = index;
@@ -982,30 +1248,48 @@ QByteArray PdfDocument::extractPages(const QList<int> &indices) const
         throw MuError(QStringLiteral("No pages were selected"));
 
     fz_context *ctx = MuContext::forThread();
-    const std::lock_guard<std::mutex> guard(m_parseMutex);
+    const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
 
     pdf_document *destination = nullptr;
     pdf_graft_map *map = nullptr;
     fz_var(destination);
     fz_var(map);
 
-    QByteArray bytes;
+    int grafted = 0;
+    fz_var(grafted);
     fz_try(ctx) {
         destination = pdf_create_document(ctx);
         map = pdf_new_graft_map(ctx, destination);
         for (const int index : indices) {
-            if (index >= 0 && index < m_pageCount)
+            if (index >= 0 && index < m_pageCount) {
                 pdf_graft_mapped_page(ctx, map, -1, source, index);
+                ++grafted;
+            }
         }
-        bytes = writeToBytes(ctx, destination, pdf_default_write_options);
     }
-    fz_always(ctx) {
+    fz_catch(ctx) {
         pdf_drop_graft_map(ctx, map);
         pdf_drop_document(ctx, destination);
-    }
-    fz_catch(ctx)
         MuContext::raise(ctx, QStringLiteral("Could not extract the selected pages"));
-
+    }
+    if (grafted == 0) {
+        pdf_drop_graft_map(ctx, map);
+        pdf_drop_document(ctx, destination);
+        throw MuError(QStringLiteral("No pages were selected"));
+    }
+    // Serialising is C++-throwing code; it must not run inside fz_try, where
+    // the throw would skip the always/catch cleanup and unbalance MuPDF's
+    // error stack.
+    QByteArray bytes;
+    try {
+        bytes = writeToBytes(ctx, destination, pdf_default_write_options);
+    } catch (...) {
+        pdf_drop_graft_map(ctx, map);
+        pdf_drop_document(ctx, destination);
+        throw;
+    }
+    pdf_drop_graft_map(ctx, map);
+    pdf_drop_document(ctx, destination);
     return bytes;
 }
 
@@ -1021,7 +1305,7 @@ void PdfDocument::duplicatePage(int index)
     fz_context *ctx = MuContext::forThread();
 
     {
-        const std::lock_guard<std::mutex> guard(m_parseMutex);
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
         fz_buffer *buffer = nullptr;
         fz_stream *stream = nullptr;
         pdf_document *source = nullptr;
@@ -1045,10 +1329,14 @@ void PdfDocument::duplicatePage(int index)
             fz_drop_stream(ctx, stream);
             fz_drop_buffer(ctx, buffer);
         }
-        fz_catch(ctx)
+        fz_catch(ctx) {
+            markEdited();
+            refreshStructure();
             MuContext::raise(ctx, QStringLiteral("Could not duplicate page %1").arg(index + 1));
+        }
     }
     markEdited();
+    refreshStructure();
 }
 
 void PdfDocument::appendPagesFrom(const QString &path, const QString &password)
@@ -1058,7 +1346,7 @@ void PdfDocument::appendPagesFrom(const QString &path, const QString &password)
     const QByteArray nativePath = path.toUtf8();
 
     {
-        const std::lock_guard<std::mutex> guard(m_parseMutex);
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
         fz_document *opened = nullptr;
         pdf_graft_map *map = nullptr;
         fz_var(opened);
@@ -1084,11 +1372,16 @@ void PdfDocument::appendPagesFrom(const QString &path, const QString &password)
             pdf_drop_graft_map(ctx, map);
             fz_drop_document(ctx, opened);
         }
-        fz_catch(ctx)
+        fz_catch(ctx) {
+            // A partial graft may already have appended some pages.
+            markEdited();
+            refreshStructure();
             MuContext::raise(ctx, QStringLiteral("Could not merge %1")
                                       .arg(QFileInfo(path).fileName()));
+        }
     }
     markEdited();
+    refreshStructure();
 }
 
 bool PdfDocument::applyRedactions(int pageIndex, const RedactOptions &options)
@@ -1100,7 +1393,7 @@ bool PdfDocument::applyRedactions(int pageIndex, const RedactOptions &options)
     fz_context *ctx = MuContext::forThread();
     bool changed = false;
     {
-        const std::lock_guard<std::mutex> guard(m_parseMutex);
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
         pdf_page *page = nullptr;
         fz_var(page);
         fz_var(changed);
@@ -1135,13 +1428,18 @@ bool PdfDocument::applyRedactions(int pageIndex, const RedactOptions &options)
         }
         fz_always(ctx)
             fz_drop_page(ctx, reinterpret_cast<fz_page *>(page));
-        fz_catch(ctx)
+        fz_catch(ctx) {
+            markEditedRequiringFullRewrite();
+            discardPageCaches(pageIndex);
             MuContext::raise(ctx, QStringLiteral("Could not apply redactions on page %1")
                                       .arg(pageIndex + 1));
+        }
     }
 
     if (changed) {
-        markEdited();
+        // Redacted content must not remain recoverable in an appended
+        // incremental revision.
+        markEditedRequiringFullRewrite();
         discardPageCaches(pageIndex);
     }
     return changed;
@@ -1178,7 +1476,7 @@ void PdfDocument::updateCachedPageSize(int index)
     }
     if (!size.isValid() || size.isEmpty()) {
         fz_context *ctx = MuContext::forThread();
-        const std::lock_guard<std::mutex> guard(m_parseMutex);
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
         fz_page *page = nullptr;
         fz_rect bounds = fz_empty_rect;
         fz_var(page);
@@ -1216,6 +1514,8 @@ bool seekOutline(fz_context *ctx, fz_outline_iterator *iter, const QList<int> &p
         return false;
 
     for (int depth = 0; depth < path.size(); ++depth) {
+        if (path.at(depth) < 0)
+            return false;
         if (depth > 0 && fz_outline_iterator_down(ctx, iter) != 0)
             return false;
         for (int step = 0; step < path.at(depth); ++step) {
@@ -1239,7 +1539,7 @@ bool PdfDocument::addBookmark(const QString &title, int pageIndex)
     bool added = false;
 
     {
-        const std::lock_guard<std::mutex> guard(m_parseMutex);
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
         fz_outline_iterator *iter = nullptr;
         char *uri = nullptr;
         fz_var(iter);
@@ -1287,7 +1587,7 @@ bool PdfDocument::addChildBookmark(const QList<int> &parentPath, const QString &
     bool added = false;
 
     {
-        const std::lock_guard<std::mutex> guard(m_parseMutex);
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
         fz_outline_iterator *iter = nullptr;
         char *uri = nullptr;
         fz_var(iter);
@@ -1340,7 +1640,7 @@ bool PdfDocument::renameBookmark(const QList<int> &path, const QString &title)
     bool renamed = false;
 
     {
-        const std::lock_guard<std::mutex> guard(m_parseMutex);
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
         fz_outline_iterator *iter = nullptr;
         fz_var(iter);
         fz_var(renamed);
@@ -1379,7 +1679,7 @@ bool PdfDocument::removeBookmark(const QList<int> &path)
     bool removed = false;
 
     {
-        const std::lock_guard<std::mutex> guard(m_parseMutex);
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
         fz_outline_iterator *iter = nullptr;
         fz_var(iter);
         fz_var(removed);
@@ -1467,7 +1767,7 @@ bool PdfDocument::replaceOutline(const QList<OutlineNode> &nodes)
     bool replaced = false;
 
     {
-        const std::lock_guard<std::mutex> guard(m_parseMutex);
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
         fz_outline_iterator *iter = nullptr;
         fz_var(iter);
         fz_var(replaced);
@@ -1519,7 +1819,7 @@ bool PdfDocument::moveBookmark(const QList<int> &path, int delta)
     const int target = index + delta;
     if (index < 0 || target < 0 || index >= siblings->size() || target >= siblings->size())
         return false;
-    siblings->swapItemsAt(index, target);
+    siblings->move(index, target);
     return replaceOutline(tree);
 }
 
@@ -1529,7 +1829,7 @@ QString PdfDocument::pageLabel(int index) const
         return {};
 
     fz_context *ctx = MuContext::forThread();
-    const std::lock_guard<std::mutex> guard(m_parseMutex);
+    const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
     char buffer[128] = { 0 };
     fz_try(ctx)
         pdf_page_label(ctx, m_pdf, index, buffer, sizeof(buffer));
@@ -1566,7 +1866,7 @@ void PdfDocument::setPageLabels(int fromPage, PageLabelStyle style, const QStrin
     fz_context *ctx = MuContext::forThread();
     const QByteArray prefixUtf8 = prefix.toUtf8();
     {
-        const std::lock_guard<std::mutex> guard(m_parseMutex);
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
         fz_try(ctx)
             pdf_set_page_labels(ctx, pdf, fromPage, muStyle, prefixUtf8.constData(), start);
         fz_catch(ctx)
@@ -1639,13 +1939,42 @@ std::shared_ptr<PdfPage> PdfDocument::page(int index) const
     if (index < 0 || index >= m_pageCount)
         return nullptr;
 
-    const std::lock_guard<std::mutex> guard(m_pageMutex);
-    if (auto cached = m_pages.at(index).lock())
-        return cached;
+    {
+        const std::lock_guard<std::mutex> guard(m_pageMutex);
+        if (index < m_pages.size()) {
+            if (auto cached = m_pages.at(index).lock())
+                return cached;
+        }
+    }
 
-    auto loaded = std::make_shared<PdfPage>(m_document, index, m_parseMutex);
-    m_pages[index] = loaded;
+    // Loading takes the parse lock and can be slow; holding the page mutex
+    // across it serialised every other page lookup behind one load. Two
+    // threads racing the same page may both load it; the loser is dropped.
+    std::shared_ptr<const void> owner;
+    try {
+        owner = weak_from_this().lock();
+    } catch (const std::bad_weak_ptr &) {
+        owner.reset();
+    }
+    auto loaded = std::make_shared<PdfPage>(m_document, index, m_parseMutex, owner);
+
+    const std::lock_guard<std::mutex> guard(m_pageMutex);
+    if (index < m_pages.size()) {
+        if (auto cached = m_pages.at(index).lock())
+            return cached;
+        m_pages[index] = loaded;
+    }
     return loaded;
+}
+
+void PdfDocument::reversePages()
+{
+    requirePdf();
+    QList<int> order;
+    order.reserve(m_pageCount);
+    for (int index = m_pageCount - 1; index >= 0; --index)
+        order.append(index);
+    reorderPages(order);
 }
 
 } // namespace sweet::core

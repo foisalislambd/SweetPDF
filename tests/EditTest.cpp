@@ -11,6 +11,7 @@
 #include "core/pdf/PdfContent.h"
 #include "core/pdf/PdfDocument.h"
 #include "core/pdf/PdfExport.h"
+#include "core/pdf/OfficeExchange.h"
 #include "core/pdf/PdfForms.h"
 #include "core/session/DocumentSession.h"
 
@@ -19,7 +20,9 @@
 #include <QFileInfo>
 #include <QImage>
 #include <QTemporaryDir>
+#include <QEventLoop>
 #include <QFile>
+#include <QTimer>
 
 #include <algorithm>
 #include <cstdio>
@@ -512,6 +515,313 @@ int main(int argc, char *argv[])
             }
             check(!leftover, "applying the marks removes the matched word");
         }
+
+        // --- Audit fixes and new core features ---------------------------
+        std::printf("audit features\n");
+        {
+            auto document = PdfDocument::open(source);
+            const int pages = document->pageCount();
+
+            document->reversePages();
+            checkEqual(document->pageCount(), pages, "reversing keeps the page count");
+            document->reversePages();
+
+            bool threw = false;
+            try {
+                document->reorderPages({ 0, 0 });
+            } catch (const std::exception &) {
+                threw = true;
+            }
+            check(threw, "a non-permutation reorder is rejected");
+
+            document->deletePages({ -1, 9999 });
+            checkEqual(document->pageCount(), pages, "deleting invalid pages is a no-op");
+
+            threw = false;
+            try {
+                (void)document->extractPages({ 9999 });
+            } catch (const std::exception &) {
+                threw = true;
+            }
+            check(threw, "extracting only invalid pages is rejected");
+
+            threw = false;
+            try {
+                document->cropPage(0, -5, 0, 0, 0);
+            } catch (const std::exception &) {
+                threw = true;
+            }
+            check(threw, "negative crop margins are rejected");
+
+            document->setPageRotation(0, 46);
+            checkEqual(document->pageRotation(0), 90, "rotation snaps to a right angle");
+            document->setPageRotation(0, 0);
+
+            DocumentInfo info = document->info();
+            info.title = QString(5000, QLatin1Char('x'));
+            document->setInfo(info);
+            auto infoRoundTrip = PdfDocument::openFromBytes(document->toBytes(), QString());
+            checkEqual(int(infoRoundTrip->info().title.size()), 5000,
+                       "long metadata is not truncated");
+
+            const QByteArray xmp = QByteArray(
+                "<?xpacket begin=\"\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\">"
+                "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/>"
+                "</x:xmpmeta><?xpacket end=\"w\"?>");
+            document->setXmpMetadata(xmp);
+            auto xmpRoundTrip = PdfDocument::openFromBytes(document->toBytes(), QString());
+            check(xmpRoundTrip->xmpMetadata() == xmp, "XMP metadata round-trips");
+
+            ViewerPreferences preferences;
+            preferences.pageMode = ViewerPreferences::PageMode::Outline;
+            preferences.pageLayout = ViewerPreferences::PageLayout::TwoPageRight;
+            preferences.displayDocTitle = true;
+            preferences.fitWindow = true;
+            document->setViewerPreferences(preferences);
+            auto prefsRoundTrip = PdfDocument::openFromBytes(document->toBytes(), QString());
+            const ViewerPreferences readBack = prefsRoundTrip->viewerPreferences();
+            check(readBack.pageMode == ViewerPreferences::PageMode::Outline
+                      && readBack.pageLayout == ViewerPreferences::PageLayout::TwoPageRight
+                      && readBack.displayDocTitle && readBack.fitWindow,
+                  "viewer preferences round-trip");
+
+            const int highlight = annotations::add(*document, highlightSpec(0));
+            check(highlight != 0, "highlight for stats/summary");
+            const DocumentStats stats = document->stats();
+            checkEqual(stats.pageCount, pages, "stats count pages");
+            check(stats.annotationCount >= 1, "stats count annotations");
+            check(!stats.pageSizes.isEmpty(), "stats list page sizes");
+            check(exporter::annotationSummary(*document)
+                      .contains(QStringLiteral("test highlight")),
+                  "annotation summary carries the note text");
+
+            AnnotationSpec polygon;
+            polygon.type = AnnotationType::Polygon;
+            polygon.pageIndex = 0;
+            polygon.points = { QPointF(100, 100), QPointF(200, 100), QPointF(150, 180) };
+            polygon.color = Qt::blue;
+            polygon.interiorColor = QColor(200, 220, 255);
+            const int polygonNumber = annotations::add(*document, polygon);
+            check(polygonNumber != 0, "a polygon annotation can be created");
+            bool polygonReadBack = false;
+            for (const Annotation &annotation : annotations::onPage(*document, 0)) {
+                if (annotation.objectNumber == polygonNumber) {
+                    polygonReadBack = annotation.type == AnnotationType::Polygon
+                        && !annotation.strokes.isEmpty()
+                        && annotation.strokes.first().size() == 3;
+                }
+            }
+            check(polygonReadBack, "polygon vertices read back");
+
+            const int ink = annotations::add(*document, inkSpec(0));
+            check(ink != 0, "ink for move test");
+            QRectF inkRect;
+            for (const Annotation &annotation : annotations::onPage(*document, 0)) {
+                if (annotation.objectNumber == ink)
+                    inkRect = annotation.rect;
+            }
+            check(annotations::setRect(*document, 0, ink, inkRect.translated(30, 20)),
+                  "an ink annotation can be moved");
+            bool inkMoved = false;
+            for (const Annotation &annotation : annotations::onPage(*document, 0)) {
+                if (annotation.objectNumber == ink && !annotation.strokes.isEmpty()
+                    && !annotation.strokes.first().isEmpty()) {
+                    inkMoved = qFuzzyCompare(annotation.strokes.first().first().x(), 130.0);
+                }
+            }
+            check(inkMoved, "moving ink moves its strokes, not only its rect");
+
+            check(!content::addLink(*document, 0, QRectF(72, 560, 100, 14),
+                                    QStringLiteral("javascript:alert(1)")),
+                  "script links are refused");
+            check(content::addLink(*document, 0, QRectF(72, 560, 100, 14),
+                                   QStringLiteral("https://example.org/a b")),
+                  "a web link with a space is accepted and encoded");
+
+            QImage picture(32, 16, QImage::Format_ARGB32_Premultiplied);
+            picture.fill(Qt::red);
+            check(content::addImage(*document, 0, picture, QRectF(96, 420, 64, 32)) != 0,
+                  "picture for image extraction");
+            const QList<EmbeddedImage> images = document->embeddedImages(0);
+            check(!images.isEmpty(), "embedded images are listed");
+            check(std::any_of(images.cbegin(), images.cend(),
+                              [](const EmbeddedImage &image) { return !image.image.isNull(); }),
+                  "an embedded image decodes");
+
+            check(document->addEmbeddedFile(QStringLiteral("empty.bin"), QByteArray(),
+                                            QStringLiteral("application/octet-stream")),
+                  "a zero-byte attachment can be embedded");
+            check(!document->addEmbeddedFile(QStringLiteral("empty.bin"), QByteArray("x"),
+                                             QStringLiteral("text/plain")),
+                  "a duplicate attachment name is refused");
+            check(document->removeEmbeddedFile(QStringLiteral("empty.bin")),
+                  "an attachment can be removed");
+            check(!document->removeEmbeddedFile(QStringLiteral("empty.bin")),
+                  "removing a missing attachment reports false");
+
+            const QString svg = QDir(workDir).filePath(QStringLiteral("page.svg"));
+            exporter::pageToSvg(*document, 0, svg);
+            QFile svgFile(svg);
+            check(svgFile.open(QIODevice::ReadOnly)
+                      && svgFile.readAll().contains("<svg"),
+                  "a page exports as SVG");
+
+            const int removedAnnotations = annotations::removeAll(*document, true);
+            check(removedAnnotations >= 3, "remove-all clears markup annotations");
+            checkEqual(annotations::onPage(*document, 0).size(), qsizetype(0),
+                       "no annotations remain after remove-all");
+            checkEqual(content::linksOnPage(*document, 0).size(), qsizetype(0),
+                       "remove-all with links clears links too");
+        }
+
+        std::printf("audit session\n");
+        {
+            DocumentSession session;
+            QString error;
+            check(session.load(source, QString(), &error), "session opens for bookmark undo");
+            check(session.addBookmark(QStringLiteral("Undoable"), 0),
+                  "a bookmark can be added through the session");
+            check(session.isModified(), "adding a bookmark marks the document modified");
+            session.undoStack()->undo();
+            check(!session.isModified(),
+                  "undoing the only edit returns to the saved state");
+            session.undoStack()->redo();
+            check(session.isModified(), "redoing the bookmark marks it modified again");
+
+            check(session.addAnnotation(highlightSpec(0)), "annotation for merge barrier");
+            const QList<Annotation> added = session.annotationsOnPage(0);
+            checkEqual(added.size(), qsizetype(1), "the annotation is there");
+            if (!added.isEmpty()) {
+                check(session.modifyAnnotation(added.first(), Qt::green, 0.5,
+                                               QStringLiteral("one")),
+                      "first modify");
+                const QString saved = QDir(workDir).filePath(QStringLiteral("merge-barrier.pdf"));
+                SaveOptions options;
+                check(session.saveAs(saved, options, false, &error), "save for merge barrier");
+                const QList<Annotation> afterSave = session.annotationsOnPage(0);
+                const int undoCount = session.undoStack()->count();
+                if (!afterSave.isEmpty()) {
+                    check(session.modifyAnnotation(afterSave.first(), Qt::blue, 0.5,
+                                                   QStringLiteral("two")),
+                          "modify after save");
+                    checkEqual(session.undoStack()->count(), undoCount + 1,
+                               "edits do not merge across a save point");
+                }
+            }
+
+            checkEqual(session.removeAllAnnotations(true), 1,
+                       "session removes all annotations undoably");
+            session.undoStack()->undo();
+            checkEqual(session.annotationsOnPage(0).size(), qsizetype(1),
+                       "undo restores the removed annotations");
+        }
+
+        std::printf("audit forms/office/export guards\n");
+        {
+            auto document = PdfDocument::open(source);
+            check(forms::createField(*document, 0, forms::NewFieldKind::Text,
+                                     QStringLiteral("name"), QRectF(72, 600, 180, 20), {}),
+                  "a text field can be created");
+            check(!forms::createField(*document, 0, forms::NewFieldKind::Text,
+                                      QStringLiteral("name"), QRectF(72, 630, 180, 20), {}),
+                  "a duplicate field name is refused");
+            check(forms::createField(*document, 0, forms::NewFieldKind::Signature,
+                                     QStringLiteral("sign"), QRectF(72, 660, 180, 30), {}),
+                  "a signature field can be created");
+            for (const FormField &field : forms::all(*document)) {
+                if (field.type == FieldType::Signature) {
+                    check(!forms::setValue(*document, field.pageIndex, field.objectNumber,
+                                           QStringLiteral("forged")),
+                          "a signature field refuses a typed value");
+                }
+            }
+
+            AnnotationSpec redact;
+            redact.type = AnnotationType::Redact;
+            redact.pageIndex = 0;
+            redact.quads = { QRectF(72, 90, 220, 14) };
+            check(annotations::add(*document, redact) != 0, "a redaction can be marked");
+            check(!forms::flatten(*document, true, true),
+                  "flattening refuses pending redactions");
+
+            const QByteArray docx = office::toDocx(
+                QStringLiteral("before\fafter\u0001end"));
+            const QStringList paragraphs = office::paragraphsFromDocx(docx);
+            check(!paragraphs.isEmpty() && !paragraphs.first().contains(QChar(0x000c))
+                      && !paragraphs.first().contains(QChar(0x0001)),
+                  "office export strips XML-illegal controls");
+            check(office::paragraphsFromDocx(QByteArray("not a zip")).isEmpty(),
+                  "a corrupt office package reads as empty");
+            const QList<QStringList> rows =
+                office::rowsFromXlsx(office::toXlsx({ { QStringLiteral("a") } }));
+            checkEqual(rows.size(), qsizetype(1), "xlsx round-trips one row");
+
+            bool threw = false;
+            try {
+                (void)exporter::pagesToImages(*document, { 0 }, workDir,
+                                              QStringLiteral("page"),
+                                              QStringLiteral("exe"), 96);
+            } catch (const std::exception &) {
+                threw = true;
+            }
+            check(threw, "page image export refuses unknown formats");
+            const QStringList escaped = exporter::pagesToImages(
+                *document, { 0, 0 }, workDir, QStringLiteral("../evil"),
+                QStringLiteral("png"), 72);
+            checkEqual(escaped.size(), qsizetype(1),
+                       "duplicate pages export once and the name cannot escape");
+            check(!escaped.isEmpty()
+                      && QFileInfo(escaped.first()).absolutePath()
+                             == QFileInfo(workDir).absoluteFilePath(),
+                  "the exported image stays in the chosen folder");
+        }
+
+        std::printf("audit render queue\n");
+        {
+            DocumentSession session;
+            QString error;
+            check(session.load(source, QString(), &error), "session opens for render test");
+            const RenderKey key = RenderKey::make(0, 2.0, 0);
+            (void)session.renderQueue()->request(0, 2.0, 0);
+            session.renderQueue()->discardQueued();
+            QEventLoop loop;
+            QTimer::singleShot(1500, &loop, &QEventLoop::quit);
+            loop.exec();
+            check(session.renderQueue()->cached(key).isNull(),
+                  "a discarded render never enters the cache");
+        }
+
+        std::printf("audit ocr paths\n");
+        {
+            auto document = PdfDocument::open(source);
+            const QString tessdata = exporter::defaultTessdataDir();
+            const bool hasEng =
+                !tessdata.isEmpty()
+                && exporter::installedOcrLanguages(tessdata).contains(QStringLiteral("eng"));
+            if (!hasEng) {
+                std::printf("  skip  OCR unicode/cancel (no eng data)\n");
+            } else {
+                const QString unicodeOut =
+                    QDir(workDir).filePath(QStringLiteral("Résultat OCR.PDF"));
+                exporter::toSearchablePdf(*document, unicodeOut, QStringLiteral("eng"),
+                                          tessdata, 120);
+                check(QFileInfo(unicodeOut).size() > 1000,
+                      "OCR writes to a Unicode .PDF destination");
+
+                QFile existing(unicodeOut);
+                check(existing.open(QIODevice::WriteOnly | QIODevice::Truncate)
+                          && existing.write("keep me") == 7,
+                      "seed an existing OCR output");
+                existing.close();
+                exporter::toSearchablePdf(
+                    *document, unicodeOut, QStringLiteral("eng"), tessdata, 120,
+                    [](int, int) { return false; });
+                QFile kept(unicodeOut);
+                check(kept.open(QIODevice::ReadOnly) && kept.readAll() == "keep me",
+                      "cancelling OCR preserves the existing output");
+            }
+        }
+
     } catch (const std::exception &failure) {
         std::fprintf(stderr, "edit test threw: %s\n", failure.what());
         return 1;

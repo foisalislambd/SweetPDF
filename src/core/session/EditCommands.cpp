@@ -29,6 +29,17 @@ AnnotationSpec specFrom(const Annotation &annotation)
     spec.contents = annotation.contents;
     spec.author = annotation.author;
     spec.iconName = annotation.iconName;
+    spec.interiorColor = annotation.interiorColor;
+    spec.fontSize = annotation.fontSize;
+    spec.inReplyTo = annotation.inReplyTo;
+    spec.print = annotation.print;
+    spec.hidden = annotation.hidden;
+    if ((annotation.type == AnnotationType::Polygon
+         || annotation.type == AnnotationType::PolyLine)
+        && !annotation.strokes.isEmpty()) {
+        spec.points = QList<QPointF>(annotation.strokes.first().cbegin(),
+                                     annotation.strokes.first().cend());
+    }
     return spec;
 }
 
@@ -51,9 +62,8 @@ void AddAnnotationCommand::redo()
 
 void AddAnnotationCommand::undo()
 {
-    if (m_objectNumber != 0)
-        m_session->deleteAnnotation(m_spec.pageIndex, m_objectNumber);
-    m_objectNumber = 0;
+    if (m_objectNumber != 0 && m_session->deleteAnnotation(m_spec.pageIndex, m_objectNumber))
+        m_objectNumber = 0;
 }
 
 // --- Remove ----------------------------------------------------------------
@@ -70,8 +80,10 @@ RemoveAnnotationCommand::RemoveAnnotationCommand(DocumentSession *session,
 
 void RemoveAnnotationCommand::redo()
 {
-    m_session->deleteAnnotation(m_spec.pageIndex, m_objectNumber);
-    m_objectNumber = 0;
+    // Only forget the object when it is really gone; clearing it after a
+    // failed delete made the next redo delete nothing and undo duplicate it.
+    if (m_objectNumber != 0 && m_session->deleteAnnotation(m_spec.pageIndex, m_objectNumber))
+        m_objectNumber = 0;
 }
 
 void RemoveAnnotationCommand::undo()
@@ -84,7 +96,7 @@ void RemoveAnnotationCommand::undo()
 ModifyAnnotationCommand::ModifyAnnotationCommand(DocumentSession *session,
                                                  const Annotation &before, const QColor &color,
                                                  qreal opacity, const QString &contents,
-                                                 const QString &text)
+                                                 const QString &text, int mergeGeneration)
     : QUndoCommand(text)
     , m_session(session)
     , m_pageIndex(before.pageIndex)
@@ -95,6 +107,7 @@ ModifyAnnotationCommand::ModifyAnnotationCommand(DocumentSession *session,
     , m_newOpacity(opacity)
     , m_oldContents(before.contents)
     , m_newContents(contents)
+    , m_mergeGeneration(mergeGeneration)
 {
 }
 
@@ -117,7 +130,8 @@ bool ModifyAnnotationCommand::mergeWith(const QUndoCommand *other)
 {
     // Typing in a note should be one undo step, not one per keystroke.
     const auto *next = static_cast<const ModifyAnnotationCommand *>(other);
-    if (next->m_pageIndex != m_pageIndex || next->m_objectNumber != m_objectNumber)
+    if (next->m_pageIndex != m_pageIndex || next->m_objectNumber != m_objectNumber
+        || next->m_mergeGeneration != m_mergeGeneration)
         return false;
 
     m_newColor = next->m_newColor;
@@ -129,13 +143,15 @@ bool ModifyAnnotationCommand::mergeWith(const QUndoCommand *other)
 // --- Form fields -----------------------------------------------------------
 
 SetFormValueCommand::SetFormValueCommand(DocumentSession *session, int pageIndex, int objectNumber,
-                                         QString oldValue, QString newValue, const QString &text)
+                                         QString oldValue, QString newValue, const QString &text,
+                                         int mergeGeneration)
     : QUndoCommand(text)
     , m_session(session)
     , m_pageIndex(pageIndex)
     , m_objectNumber(objectNumber)
     , m_oldValue(std::move(oldValue))
     , m_newValue(std::move(newValue))
+    , m_mergeGeneration(mergeGeneration)
 {
 }
 
@@ -152,7 +168,8 @@ void SetFormValueCommand::undo()
 bool SetFormValueCommand::mergeWith(const QUndoCommand *other)
 {
     const auto *next = static_cast<const SetFormValueCommand *>(other);
-    if (next->m_pageIndex != m_pageIndex || next->m_objectNumber != m_objectNumber)
+    if (next->m_pageIndex != m_pageIndex || next->m_objectNumber != m_objectNumber
+        || next->m_mergeGeneration != m_mergeGeneration)
         return false;
 
     m_newValue = next->m_newValue;
@@ -184,11 +201,12 @@ void MoveAnnotationCommand::undo()
 }
 
 SetInfoCommand::SetInfoCommand(DocumentSession *session, DocumentInfo before, DocumentInfo after,
-                               const QString &text)
+                               const QString &text, int mergeGeneration)
     : QUndoCommand(text)
     , m_session(session)
     , m_before(std::move(before))
     , m_after(std::move(after))
+    , m_mergeGeneration(mergeGeneration)
 {
 }
 
@@ -205,6 +223,8 @@ void SetInfoCommand::undo()
 bool SetInfoCommand::mergeWith(const QUndoCommand *other)
 {
     const auto *next = static_cast<const SetInfoCommand *>(other);
+    if (next->m_mergeGeneration != m_mergeGeneration)
+        return false;
     m_after = next->m_after;
     return true;
 }

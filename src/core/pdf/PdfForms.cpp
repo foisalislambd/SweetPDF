@@ -3,6 +3,7 @@
 #include "core/pdf/Geometry.h"
 #include "core/pdf/MuVersion.h"
 #include "core/pdf/MuContext.h"
+#include "core/pdf/PdfAnnotations.h"
 #include "core/pdf/PdfDocument.h"
 #include "core/util/Logging.h"
 
@@ -128,7 +129,7 @@ bool withWidget(const PdfDocument &document, int pageIndex, int objectNumber, Vi
         return false;
 
     fz_context *ctx = MuContext::forThread();
-    const std::lock_guard<std::mutex> guard(document.parseMutex());
+    const std::lock_guard<std::recursive_mutex> guard(document.parseMutex());
 
     pdf_page *page = nullptr;
     bool found = false;
@@ -165,7 +166,7 @@ QList<FormField> onPage(const PdfDocument &document, int pageIndex)
         return fields;
 
     fz_context *ctx = MuContext::forThread();
-    const std::lock_guard<std::mutex> guard(document.parseMutex());
+    const std::lock_guard<std::recursive_mutex> guard(document.parseMutex());
 
     pdf_page *page = nullptr;
     fz_var(page);
@@ -212,10 +213,16 @@ bool setValue(PdfDocument &document, int pageIndex, int objectNumber, const QStr
 
     const bool found = withWidget(document, pageIndex, objectNumber,
                                   [&](fz_context *ctx, pdf_document *pdf, pdf_annot *widget) {
-        if (pdf_widget_is_readonly(ctx, widget))
+        if (pdf_widget_is_readonly(ctx, widget)
+            || (pdf_field_flags(ctx, pdf_annot_obj(ctx, widget)) & PDF_FIELD_IS_READ_ONLY) != 0)
             return;
 
         switch (pdf_widget_type(ctx, widget)) {
+        case PDF_WIDGET_TYPE_SIGNATURE:
+        case PDF_WIDGET_TYPE_UNKNOWN:
+            // Writing a value into a signature field corrupts the signature
+            // dictionary; unknown widgets have no value semantics at all.
+            return;
         case PDF_WIDGET_TYPE_TEXT:
             accepted = pdf_set_text_field_value(ctx, widget, utf8.constData()) != 0;
             break;
@@ -223,17 +230,34 @@ bool setValue(PdfDocument &document, int pageIndex, int objectNumber, const QStr
         case PDF_WIDGET_TYPE_LISTBOX:
             accepted = pdf_set_choice_field_value(ctx, widget, utf8.constData()) != 0;
             break;
+        case PDF_WIDGET_TYPE_BUTTON: {
+            // A pushbutton runs an action; it has no value. Checkboxes and
+            // radio buttons share the button type in some files, told apart
+            // by their field flags.
+            const int flags = pdf_field_flags(ctx, pdf_annot_obj(ctx, widget));
+            if ((flags & PDF_BTN_FIELD_IS_PUSHBUTTON) != 0)
+                return;
+            accepted = pdf_set_field_value(ctx, pdf, pdf_annot_obj(ctx, widget), utf8.constData(),
+                                           0)
+                != 0;
+            break;
+        }
         default:
-            // Buttons carry a state name rather than free text, and MuPDF's
-            // generic setter is the one that knows how to toggle them.
             accepted = pdf_set_field_value(ctx, pdf, pdf_annot_obj(ctx, widget), utf8.constData(),
                                            0)
                 != 0;
             break;
         }
 
-        if (accepted)
+        if (accepted) {
             pdf_update_widget(ctx, widget);
+            // Calculated fields must follow the value just typed, not lag
+            // until the file is reopened.
+            fz_try(ctx)
+                pdf_calculate_form(ctx, pdf);
+            fz_catch(ctx) {
+            }
+        }
     });
 
     if (found && accepted) {
@@ -267,7 +291,7 @@ bool resetAll(PdfDocument &document)
 
     fz_context *ctx = MuContext::forThread();
     {
-        const std::lock_guard<std::mutex> guard(document.parseMutex());
+        const std::lock_guard<std::recursive_mutex> guard(document.parseMutex());
         fz_try(ctx) {
             pdf_reset_form(ctx, pdf, nullptr, 0);
             pdf_calculate_form(ctx, pdf);
@@ -278,10 +302,7 @@ bool resetAll(PdfDocument &document)
         }
     }
 
-    for (int index = 0; index < document.pageCount(); ++index) {
-        if (auto page = document.page(index))
-            page->discardDisplayList();
-    }
+    document.discardPageCaches(-1);
     return true;
 }
 
@@ -292,9 +313,30 @@ bool flatten(PdfDocument &document, bool annotationsToo, bool widgetsToo)
     if (!pdf || (!annotationsToo && !widgetsToo))
         return false;
 
+    // Baking a pending redaction paints its black box into the content while
+    // the text underneath stays extractable — the exact leak redaction
+    // exists to prevent. A signed widget baked away destroys the signature
+    // silently. Both must be resolved first, not flattened over.
+    if (annotationsToo) {
+        for (const Annotation &annotation : annotations::all(document)) {
+            if (annotation.type == AnnotationType::Redact) {
+                qCWarning(lcPdf) << "Refusing to flatten: pending redactions remain";
+                return false;
+            }
+        }
+    }
+    if (widgetsToo) {
+        for (const FormField &field : all(document)) {
+            if (field.type == FieldType::Signature && field.signed_) {
+                qCWarning(lcPdf) << "Refusing to flatten: a signed field would be destroyed";
+                return false;
+            }
+        }
+    }
+
     fz_context *ctx = MuContext::forThread();
     {
-        const std::lock_guard<std::mutex> guard(document.parseMutex());
+        const std::lock_guard<std::recursive_mutex> guard(document.parseMutex());
         fz_try(ctx)
             pdf_bake_document(ctx, pdf, annotationsToo ? 1 : 0, widgetsToo ? 1 : 0);
         fz_catch(ctx) {
@@ -348,11 +390,13 @@ bool createField(PdfDocument &document, int pageIndex, NewFieldKind kind, const 
     bool began = false;
 
     {
-        const std::lock_guard<std::mutex> guard(document.parseMutex());
+        const std::lock_guard<std::recursive_mutex> guard(document.parseMutex());
         pdf_page *page = nullptr;
         pdf_annot *annot = nullptr;
         fz_var(page);
         fz_var(annot);
+        fz_var(began);
+        fz_var(created);
         fz_try(ctx) {
             page = pdf_load_page(ctx, pdf, pageIndex);
             pdf_begin_operation(ctx, pdf, "Create field");
@@ -369,6 +413,43 @@ bool createField(PdfDocument &document, int pageIndex, NewFieldKind kind, const 
             if (!fields) {
                 fields = pdf_new_array(ctx, pdf, 1);
                 pdf_dict_put_drop(ctx, acroform, PDF_NAME(Fields), fields);
+            }
+            // A field name identifies the field: a second field with the
+            // same name silently shares the first one's value. Radio groups
+            // are the one deliberate exception (kids of one parent).
+            if (kind != NewFieldKind::Radio) {
+                const int existing = pdf_array_len(ctx, fields);
+                for (int fieldIndex = 0; fieldIndex < existing; ++fieldIndex) {
+                    const char *name = pdf_to_text_string(
+                        ctx, pdf_dict_get(ctx, pdf_array_get(ctx, fields, fieldIndex),
+                                          PDF_NAME(T)));
+                    if (name && fieldName == name)
+                        fz_throw(ctx, FZ_ERROR_ARGUMENT, "a field with that name exists");
+                }
+            }
+            // Default resources so other readers can render appearances
+            // without regenerating them, and SigFlags so a signature field
+            // is announced as one.
+            if (!pdf_dict_gets(ctx, acroform, "DR")) {
+                pdf_obj *font = pdf_new_dict(ctx, pdf, 1);
+                pdf_obj *helv = pdf_new_dict(ctx, pdf, 3);
+                pdf_dict_put(ctx, helv, PDF_NAME(Type), PDF_NAME(Font));
+                pdf_dict_put(ctx, helv, PDF_NAME(Subtype), PDF_NAME(Type1));
+                pdf_obj *baseFont = pdf_new_name(ctx, "Helvetica");
+                pdf_dict_put_drop(ctx, helv, PDF_NAME(BaseFont), baseFont);
+                pdf_obj *helvKey = pdf_new_name(ctx, "Helv");
+                pdf_dict_put_drop(ctx, font, helvKey, helv);
+                pdf_drop_obj(ctx, helvKey);
+                pdf_obj *resources = pdf_new_dict(ctx, pdf, 1);
+                pdf_dict_put_drop(ctx, resources, PDF_NAME(Font), font);
+                pdf_obj *drKey = pdf_new_name(ctx, "DR");
+                pdf_dict_put_drop(ctx, acroform, drKey, resources);
+                pdf_drop_obj(ctx, drKey);
+            }
+            if (kind == NewFieldKind::Signature) {
+                pdf_obj *sigKey = pdf_new_name(ctx, "SigFlags");
+                pdf_dict_put_int(ctx, acroform, sigKey, 3);
+                pdf_drop_obj(ctx, sigKey);
             }
 
             pdf_set_annot_rect(ctx, annot, toFzRect(rect));
@@ -410,7 +491,9 @@ bool createField(PdfDocument &document, int pageIndex, NewFieldKind kind, const 
                 pdf_dict_put(ctx, obj, PDF_NAME(Parent), parent);
                 pdf_dict_put_name(ctx, obj, PDF_NAME(AS), "Off");
                 pdf_obj *kids = pdf_dict_get(ctx, parent, PDF_NAME(Kids));
-                fz_snprintf(radioOn, sizeof(radioOn), "Ch%d", pdf_array_len(ctx, kids));
+                // Unique per widget: counting kids collides after a kid is
+                // deleted, and two radios sharing an on-state select together.
+                fz_snprintf(radioOn, sizeof(radioOn), "Ch%d", pdf_to_num(ctx, obj));
                 pdf_array_push(ctx, kids, obj);
             } else if (kind == NewFieldKind::Signature) {
                 pdf_dict_put(ctx, obj, PDF_NAME(FT), PDF_NAME(Sig));

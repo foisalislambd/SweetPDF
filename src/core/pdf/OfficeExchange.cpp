@@ -8,6 +8,7 @@
 #include <QFileInfo>
 #include <QHash>
 #include <QPair>
+#include <QSet>
 #include <QXmlStreamReader>
 
 #include <algorithm>
@@ -129,32 +130,48 @@ QByteArray storedZip(const QList<QPair<QString, QByteArray>> &files)
     return archive;
 }
 
-QByteArray inflateRaw(const unsigned char *data, size_t length, size_t expected)
+constexpr qsizetype maxEntryBytes = 64 * 1024 * 1024;
+constexpr qsizetype maxPackageBytes = 256 * 1024 * 1024;
+constexpr int maxEntries = 4096;
+
+/// Inflates at most `cap` bytes. The old fz_read_all trusted the archive:
+/// a crafted package whose entries expand without bound (a zip bomb) took
+/// the whole machine's memory with it. Returns empty on overflow/error.
+QByteArray inflateRaw(const unsigned char *data, size_t length, size_t expected, qsizetype cap)
 {
+    if (expected > size_t(cap))
+        return {};
     fz_context *ctx = MuContext::forThread();
     fz_stream *memory = nullptr;
     fz_stream *inflated = nullptr;
-    fz_buffer *buffer = nullptr;
     fz_var(memory);
     fz_var(inflated);
-    fz_var(buffer);
     QByteArray out;
+    bool ok = true;
+    fz_var(ok);
     fz_try(ctx) {
         memory = fz_open_memory(ctx, data, length);
-        // fz_open_flated keeps the chain; this function still owns memory.
         inflated = fz_open_flated(ctx, memory, -15);
-        buffer = fz_read_all(ctx, inflated, expected > 0 ? expected : 1024);
-        unsigned char *storage = nullptr;
-        const size_t count = fz_buffer_storage(ctx, buffer, &storage);
-        out = QByteArray(reinterpret_cast<const char *>(storage), int(count));
+        unsigned char chunk[64 * 1024];
+        for (;;) {
+            const size_t got = fz_read(ctx, inflated, chunk, sizeof(chunk));
+            if (got == 0)
+                break;
+            if (out.size() + qsizetype(got) > cap) {
+                ok = false;
+                break;
+            }
+            out.append(reinterpret_cast<const char *>(chunk), qsizetype(got));
+        }
     }
     fz_always(ctx) {
-        fz_drop_buffer(ctx, buffer);
         fz_drop_stream(ctx, inflated);
         fz_drop_stream(ctx, memory);
     }
     fz_catch(ctx)
-        out.clear();
+        ok = false;
+    if (!ok || (expected > 0 && out.size() != qsizetype(expected)))
+        return {};
     return out;
 }
 
@@ -165,10 +182,13 @@ QHash<QString, QByteArray> unzip(const QByteArray &package)
         return files;
 
     int eocd = -1;
-    const int scanFrom = qMax(0, package.size() - (22 + 65535));
-    for (int index = package.size() - 22; index >= scanFrom; --index) {
+    const int scanFrom = qMax(0, int(package.size()) - (22 + 65535));
+    for (int index = int(package.size()) - 22; index >= scanFrom; --index) {
         if (package.at(index) == 'P' && package.at(index + 1) == 'K' && package.at(index + 2) == 5
-            && package.at(index + 3) == 6) {
+            && package.at(index + 3) == 6
+            // The comment length must land exactly on the end of file, or
+            // this signature is inside a comment/entry, not the real EOCD.
+            && index + 22 + read16(package, index + 20) == package.size()) {
             eocd = index;
             break;
         }
@@ -176,12 +196,14 @@ QHash<QString, QByteArray> unzip(const QByteArray &package)
     if (eocd < 0)
         return files;
 
-    const int count = read16(package, eocd + 10);
+    const int count = qMin<int>(read16(package, eocd + 10), maxEntries);
+    qsizetype totalBytes = 0;
     int cursor = int(read32(package, eocd + 16));
     for (int index = 0; index < count && cursor + 46 <= package.size(); ++index) {
         if (read32(package, cursor) != 0x02014b50u)
             break;
         const quint16 method = read16(package, cursor + 10);
+        const quint32 expectedCrc = read32(package, cursor + 16);
         const quint32 compressed = read32(package, cursor + 20);
         const quint32 uncompressed = read32(package, cursor + 24);
         const quint16 nameLength = read16(package, cursor + 28);
@@ -190,32 +212,83 @@ QHash<QString, QByteArray> unzip(const QByteArray &package)
         const int local = int(read32(package, cursor + 42));
         if (!inRange(package, cursor + 46, nameLength))
             break;
-        const QString name = QString::fromUtf8(package.mid(cursor + 46, nameLength));
+        QString name = QString::fromUtf8(package.mid(cursor + 46, nameLength));
+        name.replace(QLatin1Char('\\'), QLatin1Char('/'));
+        while (name.startsWith(QStringLiteral("./")))
+            name.remove(0, 2);
         const int next = cursor + 46 + nameLength + extraLength + commentLength;
         if (next < cursor)
             break;
         cursor = next;
-        if (!inRange(package, local, 30))
+        // First entry wins: a later duplicate must not shadow the part a
+        // reader already validated.
+        if (files.contains(name) || uncompressed > quint32(maxEntryBytes)
+            || totalBytes + uncompressed > maxPackageBytes)
+            continue;
+        if (!inRange(package, local, 30) || read32(package, local) != 0x04034b50u
+            || read16(package, local + 8) != method)
             continue;
         const quint16 localName = read16(package, local + 26);
         const quint16 localExtra = read16(package, local + 28);
+        if (!inRange(package, local + 30, localName)
+            || QString::fromUtf8(package.mid(local + 30, localName))
+                       .replace(QLatin1Char('\\'), QLatin1Char('/'))
+                   != name)
+            continue;
         const int dataAt = local + 30 + localName + localExtra;
         if (dataAt < 0 || quint32(compressed) > quint32(package.size())
             || dataAt > package.size() - int(compressed))
             continue;
         const QByteArray payload = package.mid(dataAt, int(compressed));
-        if (method == 0)
-            files.insert(name, payload);
-        else if (method == 8)
-            files.insert(name, inflateRaw(reinterpret_cast<const unsigned char *>(payload.constData()),
-                                          size_t(payload.size()), uncompressed));
+        QByteArray contents;
+        if (method == 0 && payload.size() == qsizetype(uncompressed))
+            contents = payload;
+        else if (method == 8) {
+            contents = inflateRaw(
+                reinterpret_cast<const unsigned char *>(payload.constData()),
+                size_t(payload.size()), uncompressed,
+                qMin(maxEntryBytes, maxPackageBytes - totalBytes));
+        } else {
+            continue;
+        }
+        if (contents.size() != qsizetype(uncompressed) || crc32(contents) != expectedCrc)
+            continue;
+        totalBytes += contents.size();
+        files.insert(name, contents);
     }
     return files;
 }
 
 QString xmlEscape(const QString &text)
 {
-    return text.toHtmlEscaped();
+    // XML 1.0 forbids most control characters outright — escaping cannot
+    // save them, and page text routinely carries form feeds and other
+    // controls. Drop/replace them, and lone surrogates, before escaping.
+    QString clean;
+    clean.reserve(text.size());
+    for (int index = 0; index < text.size(); ++index) {
+        const QChar character = text.at(index);
+        const ushort code = character.unicode();
+        if (character.isHighSurrogate()) {
+            if (index + 1 < text.size() && text.at(index + 1).isLowSurrogate()) {
+                clean.append(character);
+                clean.append(text.at(++index));
+            }
+            continue;
+        }
+        if (character.isLowSurrogate())
+            continue;
+        if (code == 0x0c) { // Form feed: page break in extracted text.
+            clean.append(QLatin1Char('\n'));
+        } else if (code < 0x20 && code != '\t' && code != '\n' && code != '\r') {
+            continue;
+        } else if (code == 0xfffe || code == 0xffff) {
+            continue;
+        } else {
+            clean.append(character);
+        }
+    }
+    return clean.toHtmlEscaped();
 }
 
 QString contentTypes(const QStringList &overrides)
@@ -249,6 +322,9 @@ QStringList wrapLines(const QString &paragraph, int width)
         int split = remaining.lastIndexOf(QLatin1Char(' '), width);
         if (split <= 0)
             split = width;
+        // Never cut a surrogate pair in half.
+        if (split > 0 && split < remaining.size() && remaining.at(split - 1).isHighSurrogate())
+            ++split;
         lines.append(remaining.left(split).trimmed());
         remaining = remaining.mid(split).trimmed();
     }
@@ -435,6 +511,12 @@ QStringList paragraphsFromDocx(const QByteArray &package)
             current.clear();
         } else if (reader.name() == QLatin1String("t") && reader.isStartElement()) {
             current += reader.readElementText(QXmlStreamReader::IncludeChildElements);
+        } else if (reader.isStartElement() && reader.name() == QLatin1String("tab")) {
+            current += QLatin1Char('\t');
+        } else if (reader.isStartElement()
+                   && (reader.name() == QLatin1String("br")
+                       || reader.name() == QLatin1String("cr"))) {
+            current += QLatin1Char('\n');
         }
     }
     if (!current.isEmpty())
@@ -462,17 +544,31 @@ QList<QStringList> rowsFromXlsx(const QByteArray &package)
         }
     }
 
+    // The first worksheet part, whatever it is named.
+    QString sheetPart = QStringLiteral("xl/worksheets/sheet1.xml");
+    if (!files.contains(sheetPart)) {
+        for (auto it = files.cbegin(); it != files.cend(); ++it) {
+            if (it.key().startsWith(QLatin1String("xl/worksheets/"))
+                && it.key().endsWith(QLatin1String(".xml"))) {
+                sheetPart = it.key();
+                break;
+            }
+        }
+    }
     QList<QStringList> rows;
-    QXmlStreamReader sheet(files.value(QStringLiteral("xl/worksheets/sheet1.xml")));
+    QXmlStreamReader sheet(files.value(sheetPart));
     QStringList row;
     QString cellType;
     int column = 0;
+    constexpr int maxColumn = 16384; // Excel's own limit (XFD).
     const auto place = [&row](int at, const QString &value) {
+        if (at < 0 || at >= maxColumn)
+            return;
         while (row.size() < at)
             row.append(QString());
         if (row.size() == at)
             row.append(value);
-        else if (at >= 0 && at < row.size())
+        else
             row[at] = value;
     };
     while (!sheet.atEnd()) {
@@ -480,6 +576,13 @@ QList<QStringList> rowsFromXlsx(const QByteArray &package)
         if (sheet.isStartElement() && sheet.name() == QLatin1String("row")) {
             row.clear();
             column = 0;
+            // Sparse sheets skip empty rows entirely; keep the gap so row
+            // numbers still line up with the source.
+            const int rowNumber = sheet.attributes().value(QLatin1String("r")).toInt();
+            if (rowNumber > 0 && rowNumber <= 1048576) {
+                while (rows.size() < rowNumber - 1)
+                    rows.append(QStringList());
+            }
         } else if (sheet.isEndElement() && sheet.name() == QLatin1String("row")) {
             rows.append(row);
         } else if (sheet.isStartElement() && sheet.name() == QLatin1String("c")) {
@@ -492,19 +595,28 @@ QList<QStringList> rowsFromXlsx(const QByteArray &package)
                     break;
                 sawLetter = true;
                 decoded = decoded * 26 + (character.toUpper().unicode() - u'A' + 1);
+                if (decoded > maxColumn) // Crafted refs must not pad to OOM.
+                    break;
             }
-            column = sawLetter ? decoded - 1 : row.size();
+            column = sawLetter ? decoded - 1 : int(row.size());
         } else if (sheet.isStartElement() && sheet.name() == QLatin1String("v")) {
             const QString value = sheet.readElementText();
             if (cellType == QLatin1String("s")) {
                 const int index = value.toInt();
                 place(column, index >= 0 && index < shared.size() ? shared.at(index) : value);
+            } else if (cellType == QLatin1String("b")) {
+                place(column, value == QLatin1String("1") ? QStringLiteral("TRUE")
+                                                           : QStringLiteral("FALSE"));
             } else {
                 place(column, value);
             }
         } else if (sheet.isStartElement() && sheet.name() == QLatin1String("t")
                    && cellType == QLatin1String("inlineStr")) {
-            place(column, sheet.readElementText(QXmlStreamReader::IncludeChildElements));
+            // Inline strings are runs: append, do not overwrite earlier runs.
+            const QString run = sheet.readElementText(QXmlStreamReader::IncludeChildElements);
+            const QString existing =
+                column >= 0 && column < row.size() ? row.at(column) : QString();
+            place(column, existing + run);
         }
     }
     return rows;
@@ -576,6 +688,8 @@ std::shared_ptr<PdfDocument> pdfFromParagraphs(const QStringList &paragraphs)
         if (y > size.height() - 54.0) {
             ++page;
             document->insertBlankPage(page, size);
+            if (document->pageCount() <= page)
+                throw MuError(QStringLiteral("Could not add a page for the imported text"));
             y = 54.0;
         }
         if (!line.isEmpty()) {
@@ -588,7 +702,8 @@ std::shared_ptr<PdfDocument> pdfFromParagraphs(const QStringList &paragraphs)
             spec.color = QColor(Qt::black);
             spec.borderWidth = 0;
             spec.opacity = 1;
-            annotations::add(*document, spec);
+            if (annotations::add(*document, spec) == 0)
+                throw MuError(QStringLiteral("Could not write the imported text"));
         }
         y += step;
     }
@@ -604,15 +719,36 @@ QList<Item> run(const QStringList &files, const QString &directory, Job job,
 {
     QList<Item> results;
     QDir().mkpath(directory);
+    QSet<QString> usedOutputs;
+    bool cancelled = false;
     for (int index = 0; index < files.size(); ++index) {
-        if (progress && !progress(index, files.size()))
+        if (progress && !progress(index, files.size())) {
+            cancelled = true;
             break;
+        }
         Item item;
         item.input = files.at(index);
         const QFileInfo info(item.input);
         QString output = QDir(directory).filePath(info.fileName());
-        if (QFileInfo(output).absoluteFilePath() == info.absoluteFilePath())
-            output = QDir(directory).filePath(info.completeBaseName() + QStringLiteral("-edited.pdf"));
+        const QString canonicalInput = info.canonicalFilePath();
+        const auto aliasesInput = [&](const QString &candidate) {
+            const QFileInfo candidateInfo(candidate);
+            return candidateInfo.absoluteFilePath() == info.absoluteFilePath()
+                || (!canonicalInput.isEmpty()
+                    && candidateInfo.canonicalFilePath() == canonicalInput);
+        };
+        if (aliasesInput(output)) {
+            output = QDir(directory).filePath(info.completeBaseName()
+                                              + QStringLiteral("-edited.pdf"));
+        }
+        // Two inputs with the same base name must not overwrite each other.
+        for (int suffix = 2; usedOutputs.contains(QFileInfo(output).absoluteFilePath())
+             || aliasesInput(output);
+             ++suffix) {
+            output = QDir(directory).filePath(
+                QStringLiteral("%1-%2.pdf").arg(info.completeBaseName()).arg(suffix));
+        }
+        usedOutputs.insert(QFileInfo(output).absoluteFilePath());
         item.output = output;
         try {
             auto document = PdfDocument::open(item.input);
@@ -632,7 +768,7 @@ QList<Item> run(const QStringList &files, const QString &directory, Job job,
         }
         results.append(item);
     }
-    if (progress)
+    if (progress && !cancelled)
         progress(files.size(), files.size());
     return results;
 }

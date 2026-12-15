@@ -45,6 +45,9 @@ QList<Link> linksOnPage(const PdfDocument &document, int pageIndex);
 /// none there.
 bool removeLinkAt(PdfDocument &document, int pageIndex, const QPointF &at);
 
+/// Removes every link in the document and returns how many there were.
+int removeAllLinks(PdfDocument &document);
+
 /// The document-internal URI that jumps to the top of `pageIndex`, for links
 /// that point somewhere else in the same file.
 QString internalUri(const PdfDocument &document, int pageIndex);

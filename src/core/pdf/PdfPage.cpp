@@ -61,11 +61,13 @@ QImage pixmapToImage(fz_context *ctx, fz_pixmap *pixmap)
 
 } // namespace
 
-PdfPage::PdfPage(fz_document *document, int index, std::mutex &parseMutex)
-    : m_parseMutex(&parseMutex)
+PdfPage::PdfPage(fz_document *document, int index, std::recursive_mutex &parseMutex,
+                 std::shared_ptr<const void> owner)
+    : m_owner(std::move(owner))
+    , m_parseMutex(&parseMutex)
     , m_index(index)
 {
-    const std::lock_guard<std::mutex> guard(parseMutex);
+    const std::lock_guard<std::recursive_mutex> guard(parseMutex);
     fz_context *ctx = MuContext::forThread();
 
     fz_page *page = nullptr;
@@ -91,7 +93,7 @@ PdfPage::PdfPage(fz_document *document, int index, std::mutex &parseMutex)
 
 PdfPage::~PdfPage()
 {
-    const std::lock_guard<std::mutex> guard(*m_parseMutex);
+    const std::lock_guard<std::recursive_mutex> guard(*m_parseMutex);
     fz_context *ctx = MuContext::forThread();
     if (m_displayList) {
         fz_drop_display_list(ctx, m_displayList);
@@ -113,7 +115,7 @@ QSizeF PdfPage::sizePoints(int rotation) const
 
 fz_display_list *PdfPage::displayList(fz_context *ctx) const
 {
-    const std::lock_guard<std::mutex> guard(*m_parseMutex);
+    const std::lock_guard<std::recursive_mutex> guard(*m_parseMutex);
     if (!m_displayList) {
         fz_display_list *list = nullptr;
         fz_device *device = nullptr;
@@ -154,8 +156,15 @@ QTransform PdfPage::pageToImage(const QSizeF &sizePoints, qreal scale, int rotat
 
 QImage PdfPage::render(qreal scale, int rotation) const
 {
-    if (scale <= 0.0)
+    if (!(scale > 0.0) || !std::isfinite(scale))
         return {};
+    // A crafted page box or an extreme zoom must not turn into a
+    // multi-gigabyte pixmap allocation. 100 megapixels is far beyond any
+    // screen or print export this app requests.
+    const qreal pixels = m_sizePoints.width() * scale * m_sizePoints.height() * scale;
+    if (!(pixels <= 100'000'000.0))
+        throw MuError(QStringLiteral("Page %1 is too large to render at this zoom")
+                          .arg(m_index + 1));
 
     fz_context *ctx = MuContext::forThread();
     fz_display_list *list = displayList(ctx);
@@ -184,7 +193,12 @@ QImage PdfPage::render(qreal scale, int rotation) const
             MuContext::raise(ctx, QStringLiteral("Could not render page %1").arg(m_index + 1));
         }
 
-        image = pixmapToImage(ctx, pixmap);
+        try {
+            image = pixmapToImage(ctx, pixmap);
+        } catch (...) {
+            fz_drop_pixmap(ctx, pixmap);
+            throw;
+        }
         fz_drop_pixmap(ctx, pixmap);
         pixmap = nullptr;
     } catch (...) {
@@ -235,10 +249,12 @@ QString PdfPage::text() const
 
 std::shared_ptr<const PageText> PdfPage::textLayer() const
 {
+    quint64 generation = 0;
     {
-        const std::lock_guard<std::mutex> guard(*m_parseMutex);
+        const std::lock_guard<std::recursive_mutex> guard(*m_parseMutex);
         if (m_textLayer)
             return m_textLayer;
+        generation = m_textGeneration.load();
     }
 
     fz_context *ctx = MuContext::forThread();
@@ -254,11 +270,10 @@ std::shared_ptr<const PageText> PdfPage::textLayer() const
             fz_drop_display_list(ctx, list);
             qCWarning(lcPdf) << "Could not extract text from page" << m_index + 1 << ":"
                              << MuContext::lastError(ctx);
-            auto empty = std::make_shared<const PageText>(QString(), QList<QRectF>(),
-                                                          QList<TextRange>());
-            const std::lock_guard<std::mutex> guard(*m_parseMutex);
-            m_textLayer = empty;
-            return empty;
+            // Do not cache the failure: a transient error (out of memory)
+            // would otherwise make search silently miss this page forever.
+            return std::make_shared<const PageText>(QString(), QList<QRectF>(),
+                                                    QList<TextRange>());
         }
     } catch (...) {
         fz_drop_display_list(ctx, list);
@@ -300,35 +315,41 @@ std::shared_ptr<const PageText> PdfPage::textLayer() const
 
     auto built = std::make_shared<const PageText>(std::move(text), std::move(boxes),
                                                   std::move(lines));
-    const std::lock_guard<std::mutex> guard(*m_parseMutex);
-    m_textLayer = built;
-    return built;
+    const std::lock_guard<std::recursive_mutex> guard(*m_parseMutex);
+    // An edit during the build discarded the cache; storing this result
+    // would serve pre-edit text until the next discard.
+    if (m_textGeneration.load() == generation && !m_textLayer)
+        m_textLayer = built;
+    return m_textLayer ? m_textLayer : built;
 }
 
 void PdfPage::discardTextLayer()
 {
-    const std::lock_guard<std::mutex> guard(*m_parseMutex);
+    const std::lock_guard<std::recursive_mutex> guard(*m_parseMutex);
+    m_textGeneration.fetch_add(1);
     m_textLayer.reset();
 }
 
 void PdfPage::discardDisplayList()
 {
-    const std::lock_guard<std::mutex> guard(*m_parseMutex);
+    const std::lock_guard<std::recursive_mutex> guard(*m_parseMutex);
     if (m_displayList) {
         fz_drop_display_list(MuContext::forThread(), m_displayList);
         m_displayList = nullptr;
     }
+    m_textGeneration.fetch_add(1);
     m_textLayer.reset();
 }
 
 void PdfPage::refreshBounds()
 {
-    const std::lock_guard<std::mutex> guard(*m_parseMutex);
+    const std::lock_guard<std::recursive_mutex> guard(*m_parseMutex);
     fz_context *ctx = MuContext::forThread();
     if (m_displayList) {
         fz_drop_display_list(ctx, m_displayList);
         m_displayList = nullptr;
     }
+    m_textGeneration.fetch_add(1);
     m_textLayer.reset();
 
     fz_rect bounds = fz_empty_rect;
@@ -348,6 +369,7 @@ QList<QRectF> PdfPage::search(const QString &needle, int maxHits) const
 {
     if (needle.isEmpty() || maxHits <= 0)
         return {};
+    maxHits = qMin(maxHits, 10000);
 
     fz_context *ctx = MuContext::forThread();
     const QByteArray utf8 = needle.toUtf8();
@@ -355,7 +377,7 @@ QList<QRectF> PdfPage::search(const QString &needle, int maxHits) const
     QList<fz_quad> quads(maxHits);
     int hits = 0;
     fz_var(hits);
-    const std::lock_guard<std::mutex> guard(*m_parseMutex);
+    const std::lock_guard<std::recursive_mutex> guard(*m_parseMutex);
     fz_try(ctx)
         hits = fz_search_page(ctx, m_page, utf8.constData(), nullptr, quads.data(), maxHits);
     fz_catch(ctx) {
@@ -412,7 +434,7 @@ PdfPage::FindResult PdfPage::findText(const QString &needle, const FindOptions &
     int failed = 0;
     fz_var(failed);
     {
-        const std::lock_guard<std::mutex> guard(*m_parseMutex);
+        const std::lock_guard<std::recursive_mutex> guard(*m_parseMutex);
         fz_try(ctx)
         {
             stext = fz_new_stext_page_from_display_list(ctx, list, &extraction);

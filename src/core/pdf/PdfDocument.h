@@ -4,9 +4,11 @@
 #include "core/pdf/PdfPage.h"
 
 #include <QByteArray>
+#include <QImage>
 #include <QList>
 #include <QSizeF>
 #include <QString>
+#include <QStringList>
 
 #include <memory>
 #include <mutex>
@@ -125,6 +127,48 @@ struct EmbeddedFile
     int nameTreeIndex = -1;
 };
 
+/// One image XObject found in a page's resources, decoded.
+struct EmbeddedImage
+{
+    int pageIndex = -1;
+    int objectNumber = 0;
+    int width = 0;  ///< Pixels, as stored in the file.
+    int height = 0;
+    int bitsPerComponent = 0;
+    QString colorSpace;
+    QImage image; ///< Decoded pixels. Null when decoding failed or was skipped.
+};
+
+/// A preflight-style summary of what is inside the document.
+struct DocumentStats
+{
+    int pageCount = 0;
+    int annotationCount = 0;
+    int formFieldCount = 0;
+    int embeddedFileCount = 0;
+    int layerCount = 0;
+    int imageCount = 0;       ///< Distinct image XObjects across all pages.
+    QStringList fonts;        ///< Distinct BaseFont names, sorted.
+    QList<QSizeF> pageSizes;  ///< Distinct page sizes in points, in first-seen order.
+    bool encrypted = false;
+    bool hasJavaScript = false;
+    bool hasOutline = false;
+};
+
+/// How a viewer should present the document when it is opened.
+struct ViewerPreferences
+{
+    enum class PageMode { None, Outline, Thumbnails, FullScreen, Layers, Attachments };
+    enum class PageLayout { Single, OneColumn, TwoColumnLeft, TwoColumnRight, TwoPageLeft, TwoPageRight };
+    PageMode pageMode = PageMode::None;
+    PageLayout pageLayout = PageLayout::Single;
+    bool displayDocTitle = false; ///< Show the title instead of the file name.
+    bool hideToolbar = false;
+    bool hideMenuBar = false;
+    bool fitWindow = false;
+    bool centerWindow = false;
+};
+
 /// An opened document. Pages are loaded lazily and shared, so a thumbnail and
 /// the main view can render the same page without loading it twice.
 ///
@@ -134,7 +178,7 @@ struct EmbeddedFile
 /// is what keeps cached pages, display lists and render results from pointing at
 /// objects that no longer exist, and it makes undo a matter of keeping the
 /// previous bytes.
-class PdfDocument
+class PdfDocument : public std::enable_shared_from_this<PdfDocument>
 {
 public:
     /// Opens `path`. Throws MuError on failure, including a wrong password.
@@ -145,7 +189,8 @@ public:
     /// Opens a document held in memory. `displayPath` is only used for the title
     /// and for "save" to know where it came from; it may be empty for a document
     /// that has never been on disk.
-    static std::shared_ptr<PdfDocument> openFromBytes(QByteArray bytes, QString displayPath);
+    static std::shared_ptr<PdfDocument> openFromBytes(QByteArray bytes, QString displayPath,
+                                                      const QString &password = QString());
 
     /// An empty one-page PDF, for "New document".
     static std::shared_ptr<PdfDocument> createEmpty(const QSizeF &pageSizePoints);
@@ -213,6 +258,21 @@ public:
     /// Updates Info dictionary fields (title, author, …). Empty strings clear.
     void setInfo(const DocumentInfo &info);
 
+    /// The XMP metadata packet, or empty when the document has none.
+    QByteArray xmpMetadata() const;
+    /// Replaces the XMP metadata packet. Empty removes it. PDF only.
+    void setXmpMetadata(const QByteArray &xmp);
+
+    ViewerPreferences viewerPreferences() const;
+    void setViewerPreferences(const ViewerPreferences &preferences);
+
+    /// Preflight summary: fonts, images, annotations, forms, layers, sizes.
+    DocumentStats stats() const;
+
+    /// Decoded image XObjects used by one page (form XObjects included).
+    /// Images larger than `maxPixels` are listed but not decoded.
+    QList<EmbeddedImage> embeddedImages(int pageIndex, qint64 maxPixels = 64'000'000) const;
+
     int pageRotation(int index) const;
     void setPageRotation(int index, int degrees);
 
@@ -255,6 +315,9 @@ public:
     /// `newOrder` must be a permutation of every page index.
     void reorderPages(const QList<int> &newOrder);
 
+    /// Reverses the page order. Structural: re-open afterwards.
+    void reversePages();
+
     /// Appends every page of the PDF at `path`. Used by merge.
     void appendPagesFrom(const QString &path, const QString &password = QString());
 
@@ -291,6 +354,8 @@ public:
     QByteArray embeddedFileContents(int index) const;
     /// Adds a document-level embedded file. `mimeType` may be empty.
     bool addEmbeddedFile(const QString &name, const QByteArray &data, const QString &mimeType);
+    /// Removes a document-level embedded file by name. False when absent.
+    bool removeEmbeddedFile(const QString &name);
 
     /// Marks every match as a redaction. The content stays until redactions
     /// are applied. Throws MuError when a regular expression does not compile.
@@ -302,7 +367,7 @@ public:
     /// parseMutex() and must not let these outlive the document.
     pdf_document *pdfHandle() const noexcept { return m_pdf; }
     fz_document *handle() const noexcept { return m_document; }
-    std::mutex &parseMutex() const noexcept { return m_parseMutex; }
+    std::recursive_mutex &parseMutex() const noexcept { return m_parseMutex; }
 
     /// Re-reads page count, sizes, metadata and outline after an edit, and drops
     /// cached page objects. Callers that changed the page tree should re-open the
@@ -310,14 +375,17 @@ public:
     void refreshStructure();
 
 private:
-    PdfDocument(fz_document *document, QString path);
+    PdfDocument(fz_document *document, QString path, QByteArray backingBytes = {},
+                bool encrypted = false);
 
     /// Wraps a freshly created or opened MuPDF document, taking ownership.
     static std::shared_ptr<PdfDocument> adopt(fz_document *document, QString path,
-                                              QByteArray backingBytes = {});
+                                              QByteArray backingBytes = {},
+                                              bool encrypted = false);
 
     pdf_document *requirePdf() const;
     void markEdited();
+    void markEditedRequiringFullRewrite();
     void updateCachedPageSize(int index);
 
     void readPageSizes();
@@ -332,6 +400,10 @@ private:
     /// lazily when the document was opened from memory.
     QByteArray m_backingBytes;
     bool m_edited = false;
+    /// Set by edits whose removed content must not survive in an appended
+    /// incremental revision (redaction, strip, page deletion, text replace).
+    bool m_requiresFullRewrite = false;
+    mutable std::mutex m_structureMutex;
     mutable bool m_structureChecked = false;
     mutable bool m_structureRepaired = false;
     mutable QString m_structureWarning;
@@ -346,8 +418,10 @@ private:
 
     /// Serialises everything that reads from the file. MuPDF's own multi-thread
     /// guidance is that only rasterising a finished display list may run in
-    /// parallel; parsing must not.
-    mutable std::mutex m_parseMutex;
+    /// parallel; parsing must not. Recursive because edit paths legitimately
+    /// re-enter (an edit refreshing structure re-reads metadata and outline
+    /// while its caller still holds the lock).
+    mutable std::recursive_mutex m_parseMutex;
     mutable std::mutex m_pageMutex;
     mutable QList<std::weak_ptr<PdfPage>> m_pages;
 };

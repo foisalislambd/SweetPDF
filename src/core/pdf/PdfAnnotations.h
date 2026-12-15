@@ -27,6 +27,8 @@ enum class AnnotationType {
     Line,
     Redact, ///< Marked for removal; content goes when redactions are applied.
     Stamp,
+    Polygon,
+    PolyLine,
     Link,
     Widget, ///< Form field.
     Other,
@@ -62,6 +64,11 @@ struct Annotation
     LineEnding lineStartStyle = LineEnding::None;
     LineEnding lineEndStyle = LineEnding::None;
     QColor color;
+    QColor interiorColor; ///< Fill for Square/Circle/Polygon; invalid means none.
+    qreal fontSize = 11.0; ///< FreeText size in points.
+    int inReplyTo = 0;     ///< Object number this annotation replies to, or 0.
+    bool print = true;     ///< Annotation /F print flag.
+    bool hidden = false;   ///< Annotation /F hidden flag.
     qreal opacity = 1.0;
     qreal borderWidth = 1.5;
     QString contents;        ///< Note body, or the text of a FreeText.
@@ -79,6 +86,7 @@ struct AnnotationSpec
     QRectF rect;                    ///< Square, Circle, Note, FreeText, Redact, Stamp.
     QList<QRectF> quads;            ///< Text markup.
     QList<QPolygonF> strokes;       ///< Ink, in page points.
+    QList<QPointF> points;    ///< Polygon/PolyLine vertices, in page points.
     QPointF lineStart;              ///< Line endpoints (when type is Line).
     QPointF lineEnd;
     bool hasLineEndpoints = false;  ///< True when lineStart/lineEnd are set.
@@ -94,6 +102,8 @@ struct AnnotationSpec
     QString iconName;               ///< Stamp icon name (Draft, Approved, …).
     /// Object number of the annotation this one replies to. 0 for a new comment.
     int inReplyTo = 0;
+    bool print = true;   ///< Include when printing (annotation /F print flag).
+    bool hidden = false; ///< Hidden on screen and in print (/F hidden flag).
 };
 
 /// Reads and writes the annotations of one document.
@@ -113,6 +123,10 @@ QList<Annotation> all(const PdfDocument &document);
 int add(PdfDocument &document, const AnnotationSpec &spec);
 
 bool remove(PdfDocument &document, int pageIndex, int objectNumber);
+
+/// Removes every markup annotation in the document and returns how many.
+/// Form widgets are never touched; links only when `includeLinks` is set.
+int removeAll(PdfDocument &document, bool includeLinks = false);
 
 /// Changes colour, opacity or text of an existing annotation.
 bool update(PdfDocument &document, int pageIndex, int objectNumber, const QColor &color,

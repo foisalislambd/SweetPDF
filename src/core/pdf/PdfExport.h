@@ -26,6 +26,15 @@ QStringList pagesToImages(const PdfDocument &document, const QList<int> &indices
                           const QString &format, int dpi,
                           const ProgressCallback &progress = {});
 
+/// One page as a standalone SVG file (vector, MuPDF's SVG device).
+/// `textAsPath` draws glyphs as outlines so the file needs no fonts.
+void pageToSvg(const PdfDocument &document, int pageIndex, const QString &path,
+               bool textAsPath = true);
+
+/// Every annotation as a readable summary (page, type, author, text),
+/// for review hand-off. Empty when the document has none.
+QString annotationSummary(const PdfDocument &document);
+
 /// Plain text of the whole document, pages separated by form feeds.
 QString documentText(const PdfDocument &document, const ProgressCallback &progress = {});
 

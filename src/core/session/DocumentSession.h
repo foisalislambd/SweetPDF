@@ -200,6 +200,11 @@ public:
     bool moveBookmark(const QList<int> &path, int delta);
 
     bool addEmbeddedFile(const QString &name, const QByteArray &data, const QString &mimeType);
+    bool removeEmbeddedFile(const QString &name);
+    /// Removes every markup annotation as one undoable step. Returns count.
+    int removeAllAnnotations(bool includeLinks = false);
+    /// Reverses the page order as one undoable step.
+    bool reversePages();
     bool setPageLabels(int fromPage, PdfDocument::PageLabelStyle style, const QString &prefix,
                        int start);
     /// Marks search hits for redaction, as one undo step. Returns how many.
@@ -224,7 +229,7 @@ public:
                           const QString &contents);
     bool applyDocumentInfo(const DocumentInfo &info);
     bool applyAnnotationRect(int pageIndex, int objectNumber, const QRectF &rect);
-    void restoreDocumentBytes(const QByteArray &bytes);
+    bool restoreDocumentBytes(const QByteArray &bytes);
 
 public Q_SLOTS:
     void setCurrentPage(int pageIndex);
@@ -277,14 +282,21 @@ private:
     /// Swaps in a document and tells everyone. Used by load and by structural
     /// undo, which re-opens the document from bytes.
     void adoptDocument(std::shared_ptr<PdfDocument> document, const QString &path,
-                       bool resetHistory);
+                       bool resetHistory, bool preserveViewState = false);
+
+    /// Modified state has one source: the undo stack's clean flag, plus
+    /// edits that cannot be undone (untitled document, failed rollback).
+    void refreshModified();
 
     std::shared_ptr<PdfDocument> m_document;
     RenderQueue *m_renderQueue = nullptr;
     QUndoStack *m_undoStack = nullptr;
 
     QString m_filePath;
+    QString m_loadPassword; ///< Kept in memory so structural undo can re-open.
     bool m_modified = false;
+    bool m_dirtyOutsideStack = false;
+    int m_mergeGeneration = 0; ///< Bumped at every save point.
     int m_currentPage = 0;
     qreal m_zoom = 1.0;
     int m_rotation = 0;
