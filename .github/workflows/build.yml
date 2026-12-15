@@ -76,7 +76,7 @@ jobs:
           # kernel.org carries the same signed archive, including the amd64v3
           # packages this image asks for.
           if [ -f /etc/apt/apt-mirrors.txt ]; then
-            printf '%s\n' 'https://mirrors.edge.kernel.org/ubuntu/	priority:1' \
+            printf '%s\tpriority:1\n' 'https://mirrors.edge.kernel.org/ubuntu/' \
               | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
           fi
           # ForceIPv4: the runners have no IPv6 route, and apt otherwise
@@ -100,7 +100,7 @@ jobs:
             # retry once against the canonical archive before giving up.
             echo "::warning::apt failed via mirrors.edge.kernel.org; retrying via archive.ubuntu.com"
             if [ -f /etc/apt/apt-mirrors.txt ]; then
-              printf '%s\n' 'https://archive.ubuntu.com/ubuntu/\tpriority:1' \
+              printf '%s\tpriority:1\n' 'https://archive.ubuntu.com/ubuntu/' \
                 | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
             fi
             install_packages
