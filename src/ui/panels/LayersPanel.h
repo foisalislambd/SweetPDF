@@ -33,6 +33,7 @@ private:
     QWidget *m_list = nullptr;
     QVBoxLayout *m_listLayout = nullptr;
     QLabel *m_summary = nullptr;
+    QLabel *m_glyph = nullptr;
     bool m_writing = false;
 };
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QDialog>
+#include <QColor>
 #include <QImage>
 #include <QPainterPath>
 #include <QWidget>
@@ -26,6 +27,8 @@ public:
 
     bool isEmpty() const noexcept { return m_strokes.isEmpty(); }
     void clear();
+    void undoStroke();
+    void setInkColour(const QColor &colour) { m_ink = colour; }
 
     /// The drawing as a transparent image, cropped to the ink and rendered at
     /// `height` pixels tall. Returns a null image when nothing was drawn.
@@ -45,6 +48,7 @@ protected:
 private:
     QList<QPainterPath> m_strokes;
     bool m_drawing = false;
+    QColor m_ink = QColor(0x10, 0x1B, 0x3A);
 };
 
 /// Creates a signature to stamp onto the page: drawn by hand, typed as a name,

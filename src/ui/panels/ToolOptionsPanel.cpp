@@ -48,7 +48,7 @@ const ToolInfo toolInfo[] = {
     { Tool::Squiggly, "squiggly", "Squiggly", "Drag across text to mark it with a wavy underline.",
       true, false, false },
     { Tool::Draw, "draw", "Draw", "Draw freehand on the page. Hold the button and move.", true, true,
-      false },
+      true },
     { Tool::Note, "note", "Note", "Click the page to leave a note, then type in the bubble.", true,
       false, false },
     { Tool::AddText, "add-text", "Add text", "Click where the text should start, then type.", true,
@@ -266,7 +266,8 @@ QWidget *ToolOptionsPanel::buildColourRow(QWidget *parent)
         swatch->setCheckable(true);
         swatch->setAutoRaise(true);
         swatch->setIconSize(QSize(swatchSize, swatchSize));
-        swatch->setToolTip(colour.name());
+        swatch->setToolTip(tr("Colour %1").arg(colour.name()));
+        swatch->setAccessibleName(tr("Colour %1").arg(colour.name()));
         swatch->setProperty("sweetColour", colour);
         connect(swatch, &QToolButton::clicked, this, [this, colour] {
             if (m_session)
@@ -391,6 +392,8 @@ QWidget *ToolOptionsPanel::buildFillRow(QWidget *parent)
         swatch->setAutoRaise(true);
         swatch->setIconSize(QSize(swatchSize, swatchSize));
         swatch->setProperty("sweetColour", colour);
+        swatch->setToolTip(tr("Fill %1").arg(colour.name()));
+        swatch->setAccessibleName(tr("Fill %1").arg(colour.name()));
         connect(swatch, &QToolButton::clicked, this, [this, colour] {
             if (m_session)
                 m_session->setMarkupFill(colour);
@@ -468,6 +471,7 @@ QWidget *ToolOptionsPanel::buildShapePresets(QWidget *parent)
         chip->setAutoRaise(true);
         chip->setIconSize(QSize(18, 18));
         chip->setToolTip(tr(preset.tip));
+        chip->setAccessibleName(tr(preset.tip));
         chip->setProperty(iconNameProperty, QString::fromLatin1(preset.icon));
         const QString actionId = QString::fromLatin1(preset.actionId);
         connect(chip, &QToolButton::clicked, this,
@@ -537,7 +541,9 @@ QWidget *ToolOptionsPanel::buildStampPresets(QWidget *parent)
     grid->setContentsMargins(0, 0, 0, 0);
     grid->setSpacing(4);
 
-    const char *names[] = { "Draft", "Approved", "Confidential", "Final" };
+    const char *names[] = { "Draft",     "Approved",  "Confidential", "Final",
+                            "AsIs",      "Expired",   "NotApproved",  "Sold",
+                            "TopSecret", "Departmental" };
     int index = 0;
     for (const char *name : names) {
         auto *chip = new QToolButton(holder);

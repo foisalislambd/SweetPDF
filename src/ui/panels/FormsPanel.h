@@ -32,6 +32,9 @@ public:
 
     void setSession(sweet::core::DocumentSession *session);
 
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override;
+
     /// True when the open document has at least one fillable field.
     bool hasFields() const noexcept { return m_fieldCount > 0; }
 
@@ -54,6 +57,7 @@ private:
     QVBoxLayout *m_fieldsLayout = nullptr;
     QWidget *m_emptyState = nullptr;
     QLabel *m_summary = nullptr;
+    QLabel *m_glyph = nullptr;
     QTimer *m_rebuildTimer = nullptr;
     int m_fieldCount = 0;
 

@@ -6,7 +6,9 @@
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QHBoxLayout>
 #include <QLabel>
+#include <QPushButton>
 #include <QSignalBlocker>
 #include <QScrollArea>
 #include <QStackedLayout>
@@ -25,9 +27,18 @@ LayersPanel::LayersPanel(QWidget *parent)
     pageLayout->setContentsMargins(0, 0, 0, 0);
     pageLayout->setSpacing(0);
 
-    m_configs = new QComboBox(page);
-    m_configs->setVisible(false);
-    pageLayout->addWidget(m_configs);
+    auto *configRow = new QWidget(page);
+    auto *configLayout = new QHBoxLayout(configRow);
+    configLayout->setContentsMargins(12, 8, 12, 0);
+    auto *configLabel = new QLabel(tr("Preset:"), configRow);
+    configLayout->addWidget(configLabel);
+    m_configs = new QComboBox(configRow);
+    m_configs->setAccessibleName(tr("Layer preset"));
+    configLabel->setBuddy(m_configs);
+    configLayout->addWidget(m_configs, 1);
+    configRow->setVisible(false);
+    configRow->setObjectName(QStringLiteral("LayerConfigRow"));
+    pageLayout->addWidget(configRow);
     connect(m_configs, &QComboBox::activated, this, [this](int row) {
         if (!m_session || m_writing || row < 0)
             return;
@@ -46,6 +57,25 @@ LayersPanel::LayersPanel(QWidget *parent)
     m_summary->setContentsMargins(12, 8, 12, 4);
     m_summary->setWordWrap(true);
     pageLayout->addWidget(m_summary);
+
+    auto *bulk = new QHBoxLayout;
+    bulk->setContentsMargins(12, 2, 12, 4);
+    const auto bulkButton = [this, page, bulk](const QString &label, bool enabled) {
+        auto *button = new QPushButton(label, page);
+        connect(button, &QPushButton::clicked, this, [this, enabled] {
+            if (!m_session || !m_session->isLoaded())
+                return;
+            m_writing = true;
+            for (const core::OptionalLayer &layer : m_session->document()->layers())
+                m_session->setLayerEnabled(layer.index, enabled);
+            m_writing = false;
+            rebuild();
+        });
+        bulk->addWidget(button);
+    };
+    bulkButton(tr("Show all"), true);
+    bulkButton(tr("Hide all"), false);
+    pageLayout->addLayout(bulk);
 
     auto *scroll = new QScrollArea(page);
     scroll->setWidgetResizable(true);
@@ -67,12 +97,17 @@ LayersPanel::LayersPanel(QWidget *parent)
     emptyLayout->setSpacing(10);
     emptyLayout->addStretch(1);
 
-    auto *glyph = new QLabel(empty);
-    glyph->setAlignment(Qt::AlignCenter);
-    glyph->setPixmap(Theme::instance()
-                         .icon(QStringLiteral("layers"), Theme::instance().palette().textMuted)
-                         .pixmap(32, 32));
-    emptyLayout->addWidget(glyph);
+    m_glyph = new QLabel(empty);
+    m_glyph->setAlignment(Qt::AlignCenter);
+    const auto retint = [this] {
+        m_glyph->setPixmap(Theme::instance()
+                               .icon(QStringLiteral("layers"),
+                                     Theme::instance().palette().textMuted)
+                               .pixmap(32, 32));
+    };
+    retint();
+    connect(&Theme::instance(), &Theme::changed, this, retint);
+    emptyLayout->addWidget(m_glyph);
 
     auto *heading = new QLabel(tr("No layers"), empty);
     heading->setObjectName(QStringLiteral("PanelTitle"));
@@ -97,6 +132,7 @@ void LayersPanel::setSession(core::DocumentSession *session)
     if (m_session)
         m_session->disconnect(this);
     m_session = session;
+    m_configRow = -1; // A preset row from the previous document means nothing here.
     if (m_session) {
         connect(m_session, &core::DocumentSession::documentChanged, this, &LayersPanel::rebuild);
     }
@@ -123,7 +159,8 @@ void LayersPanel::rebuild()
     m_configs->clear();
     for (const core::LayerConfig &config : configs)
         m_configs->addItem(config.name, config.index);
-    m_configs->setVisible(!configs.isEmpty());
+    if (auto *row = findChild<QWidget *>(QStringLiteral("LayerConfigRow")))
+        row->setVisible(!configs.isEmpty());
     if (m_configRow >= 0 && m_configRow < m_configs->count())
         m_configs->setCurrentIndex(m_configRow);
 
@@ -141,7 +178,10 @@ void LayersPanel::rebuild()
         m_listLayout->insertWidget(m_listLayout->count() - 1, box);
     }
 
-    m_summary->setText(tr("%n layer(s)", nullptr, layers.size()));
+    int visible = 0;
+    for (const core::OptionalLayer &layer : layers)
+        visible += layer.enabled ? 1 : 0;
+    m_summary->setText(tr("%n layer(s), %1 visible", nullptr, layers.size()).arg(visible));
     m_stack->setCurrentIndex(layers.isEmpty() ? 1 : 0);
 }
 

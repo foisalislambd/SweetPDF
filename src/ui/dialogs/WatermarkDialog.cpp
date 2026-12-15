@@ -7,10 +7,12 @@
 #include <QComboBox>
 #include <QDialogButtonBox>
 #include <QFormLayout>
+#include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPixmap>
 #include <QPushButton>
+#include <QSettings>
 #include <QSlider>
 #include <QSpinBox>
 #include <QToolButton>
@@ -49,7 +51,10 @@ WatermarkDialog::WatermarkDialog(int pageCount, int currentPage, QWidget *parent
     auto *form = new QFormLayout;
     form->setSpacing(8);
 
-    m_text = new QLineEdit(tr("DRAFT"), this);
+    const QSettings settings;
+    m_text = new QLineEdit(
+        settings.value(QStringLiteral("watermark/text"), tr("DRAFT")).toString(), this);
+    m_text->setPlaceholderText(tr("For example DRAFT or CONFIDENTIAL"));
     form->addRow(tr("Text:"), m_text);
 
     m_colourButton = new QToolButton(this);
@@ -60,12 +65,21 @@ WatermarkDialog::WatermarkDialog(int pageCount, int currentPage, QWidget *parent
 
     m_opacity = new QSlider(Qt::Horizontal, this);
     m_opacity->setRange(5, 100);
-    m_opacity->setValue(22);
-    form->addRow(tr("Opacity:"), m_opacity);
+    m_opacity->setValue(
+        qBound(5, settings.value(QStringLiteral("watermark/opacity"), 22).toInt(), 100));
+    auto *opacityRow = new QHBoxLayout;
+    opacityRow->addWidget(m_opacity, 1);
+    auto *opacityValue = new QLabel(tr("%1%").arg(m_opacity->value()), this);
+    opacityValue->setMinimumWidth(38);
+    opacityRow->addWidget(opacityValue);
+    connect(m_opacity, &QSlider::valueChanged, opacityValue,
+            [opacityValue](int value) { opacityValue->setText(tr("%1%").arg(value)); });
+    form->addRow(tr("Opacity:"), opacityRow);
 
     m_fontSize = new QSpinBox(this);
     m_fontSize->setRange(8, 160);
-    m_fontSize->setValue(56);
+    m_fontSize->setValue(
+        qBound(8, settings.value(QStringLiteral("watermark/fontSize"), 56).toInt(), 160));
     form->addRow(tr("Size:"), m_fontSize);
 
     m_position = new QComboBox(this);
@@ -98,11 +112,36 @@ WatermarkDialog::WatermarkDialog(int pageCount, int currentPage, QWidget *parent
     buttons->button(QDialogButtonBox::Ok)->setText(tr("Add watermark"));
     layout->addWidget(buttons);
 
-    connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::accepted, this, [this] {
+        QSettings saved;
+        saved.setValue(QStringLiteral("watermark/text"), text().trimmed());
+        saved.setValue(QStringLiteral("watermark/opacity"), m_opacity->value());
+        saved.setValue(QStringLiteral("watermark/fontSize"), fontSize());
+        accept();
+    });
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
     connect(m_colourButton, &QToolButton::clicked, this, &WatermarkDialog::pickColour);
-    connect(m_scope, &QComboBox::currentIndexChanged, this,
-            [this](int index) { m_range->setEnabled(index == CustomRange); });
+    connect(m_scope, &QComboBox::currentIndexChanged, this, [this](int index) {
+        m_range->setEnabled(index == CustomRange);
+        if (index == CustomRange)
+            m_range->setFocus();
+    });
+    const auto validate = [this, buttons, note] {
+        QString problem;
+        if (text().trimmed().isEmpty())
+            problem = tr("Type the watermark text first.");
+        else if (pages().isEmpty())
+            problem = tr("No pages match. Type a range such as 1-4, 8, odd or even.");
+        buttons->button(QDialogButtonBox::Ok)->setEnabled(problem.isEmpty());
+        note->setText(problem.isEmpty()
+                          ? tr("The watermark is added as a text annotation, so it can be "
+                               "selected and removed again later.")
+                          : problem);
+    };
+    connect(m_text, &QLineEdit::textChanged, this, validate);
+    connect(m_range, &QLineEdit::textChanged, this, validate);
+    connect(m_scope, &QComboBox::currentIndexChanged, this, validate);
+    validate();
 }
 
 void WatermarkDialog::pickColour()
@@ -116,7 +155,7 @@ void WatermarkDialog::pickColour()
 
 QString WatermarkDialog::text() const
 {
-    return m_text->text();
+    return m_text->text().trimmed();
 }
 
 QColor WatermarkDialog::color() const
@@ -150,9 +189,12 @@ QList<int> WatermarkDialog::pages() const
 {
     switch (m_scope->currentIndex()) {
     case CurrentPage:
-        return { m_currentPage };
+        return (m_currentPage >= 0 && m_currentPage < m_pageCount) ? QList<int>{ m_currentPage }
+                                                                    : QList<int>{};
     case CustomRange:
-        return parsePageRange(m_range->text(), m_pageCount);
+        return m_range->text().trimmed().isEmpty()
+            ? QList<int>{}
+            : parsePageRange(m_range->text(), m_pageCount);
     default:
         return parsePageRange(QString(), m_pageCount);
     }

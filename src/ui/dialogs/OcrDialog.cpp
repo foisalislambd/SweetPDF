@@ -11,7 +11,9 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QHash>
 #include <QPushButton>
+#include <QSettings>
 #include <QSpinBox>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -50,17 +52,41 @@ OcrDialog::OcrDialog(const QString &suggestedOutput, QWidget *parent)
         m_language->addItem(tr("No languages installed"), QString());
         m_language->setEnabled(false);
     } else {
-        for (const QString &code : languages)
-            m_language->addItem(code, code);
-        const int english = m_language->findData(QStringLiteral("eng"));
-        if (english >= 0)
-            m_language->setCurrentIndex(english);
+        // Tesseract codes mean little to most people; show the language name
+        // for the common ones and keep the code beside it.
+        static const QHash<QString, QString> names = {
+            { QStringLiteral("eng"), tr("English") },   { QStringLiteral("deu"), tr("German") },
+            { QStringLiteral("fra"), tr("French") },    { QStringLiteral("spa"), tr("Spanish") },
+            { QStringLiteral("ita"), tr("Italian") },   { QStringLiteral("por"), tr("Portuguese") },
+            { QStringLiteral("nld"), tr("Dutch") },     { QStringLiteral("rus"), tr("Russian") },
+            { QStringLiteral("ara"), tr("Arabic") },    { QStringLiteral("hin"), tr("Hindi") },
+            { QStringLiteral("ben"), tr("Bengali") },   { QStringLiteral("urd"), tr("Urdu") },
+            { QStringLiteral("chi_sim"), tr("Chinese (simplified)") },
+            { QStringLiteral("chi_tra"), tr("Chinese (traditional)") },
+            { QStringLiteral("jpn"), tr("Japanese") },  { QStringLiteral("kor"), tr("Korean") },
+            { QStringLiteral("tur"), tr("Turkish") },   { QStringLiteral("pol"), tr("Polish") },
+            { QStringLiteral("ukr"), tr("Ukrainian") }, { QStringLiteral("vie"), tr("Vietnamese") },
+            { QStringLiteral("tha"), tr("Thai") },      { QStringLiteral("ind"), tr("Indonesian") },
+        };
+        for (const QString &code : languages) {
+            const QString name = names.value(code);
+            m_language->addItem(name.isEmpty() ? code
+                                               : tr("%1 (%2)").arg(name, code),
+                                code);
+        }
+        const QSettings settings;
+        int preferred = m_language->findData(
+            settings.value(QStringLiteral("ocr/language"), QStringLiteral("eng")).toString());
+        if (preferred < 0)
+            preferred = m_language->findData(QStringLiteral("eng"));
+        if (preferred >= 0)
+            m_language->setCurrentIndex(preferred);
     }
     form->addRow(tr("Language:"), m_language);
 
     m_dpi = new QSpinBox(this);
     m_dpi->setRange(150, 600);
-    m_dpi->setValue(300);
+    m_dpi->setValue(qBound(150, QSettings().value(QStringLiteral("ocr/dpi"), 300).toInt(), 600));
     m_dpi->setSingleStep(50);
     m_dpi->setSuffix(tr(" dpi"));
     form->addRow(tr("Render at:"), m_dpi);
@@ -92,9 +118,35 @@ OcrDialog::OcrDialog(const QString &suggestedOutput, QWidget *parent)
     buttons->button(QDialogButtonBox::Ok)->setEnabled(!languages.isEmpty());
     layout->addWidget(buttons);
 
-    connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::accepted, this, [this] {
+        QSettings settings;
+        settings.setValue(QStringLiteral("ocr/language"), language());
+        settings.setValue(QStringLiteral("ocr/dpi"), dpi());
+        accept();
+    });
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
     connect(browse, &QToolButton::clicked, this, &OcrDialog::chooseOutput);
+
+    const QString baseHint = m_hint->text();
+    const auto validate = [this, buttons, baseHint, hasLanguages = !languages.isEmpty()] {
+        const QString path = outputPath();
+        const QFileInfo info(path);
+        QString problem;
+        if (!hasLanguages)
+            problem = baseHint;
+        else if (path.isEmpty())
+            problem = tr("Choose where to save the searchable PDF.");
+        else if (!info.absoluteDir().exists())
+            problem = tr("That folder does not exist.");
+        else if (info.exists() && !info.isWritable())
+            problem = tr("That file exists and is not writable.");
+        buttons->button(QDialogButtonBox::Ok)->setEnabled(problem.isEmpty());
+        m_hint->setText(!problem.isEmpty() ? problem
+                        : info.exists()    ? tr("That file already exists and will be replaced.")
+                                           : baseHint);
+    };
+    connect(m_output, &QLineEdit::textChanged, this, validate);
+    validate();
 }
 
 void OcrDialog::chooseOutput()
@@ -114,7 +166,10 @@ QString OcrDialog::language() const
 
 QString OcrDialog::outputPath() const
 {
-    return m_output->text();
+    QString path = m_output->text().trimmed();
+    if (!path.isEmpty() && !path.endsWith(QStringLiteral(".pdf"), Qt::CaseInsensitive))
+        path += QStringLiteral(".pdf");
+    return path;
 }
 
 QString OcrDialog::tessdataDir() const

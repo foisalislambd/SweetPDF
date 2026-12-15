@@ -6,6 +6,8 @@
 #include <QInputDialog>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QLineEdit>
+#include <QShortcut>
 #include <QListWidget>
 #include <QMenu>
 #include <QStackedLayout>
@@ -69,7 +71,33 @@ CommentsPanel::CommentsPanel(QWidget *parent)
     stack->setContentsMargins(0, 0, 0, 0);
     stack->setStackingMode(QStackedLayout::StackOne);
 
-    m_list = new QListWidget(this);
+    auto *listPage = new QWidget(this);
+    auto *listLayout = new QVBoxLayout(listPage);
+    listLayout->setContentsMargins(0, 0, 0, 0);
+    listLayout->setSpacing(0);
+    m_summary = new QLabel(listPage);
+    m_summary->setObjectName(QStringLiteral("SectionLabel"));
+    m_summary->setContentsMargins(12, 8, 12, 4);
+    listLayout->addWidget(m_summary);
+    m_filter = new QLineEdit(listPage);
+    m_filter->setPlaceholderText(tr("Filter comments…"));
+    m_filter->setClearButtonEnabled(true);
+    m_filter->setAccessibleName(tr("Filter comments"));
+    listLayout->addWidget(m_filter);
+    connect(m_filter, &QLineEdit::textChanged, this, [this](const QString &text) {
+        int shown = 0;
+        for (int row = 0; row < m_list->count(); ++row) {
+            QListWidgetItem *item = m_list->item(row);
+            const bool match = text.isEmpty()
+                || item->text().contains(text, Qt::CaseInsensitive)
+                || item->toolTip().contains(text, Qt::CaseInsensitive);
+            item->setHidden(!match);
+            shown += match ? 1 : 0;
+        }
+        m_summary->setText(tr("%1 of %n comment(s)", nullptr, m_list->count()).arg(shown));
+    });
+
+    m_list = new QListWidget(listPage);
     m_list->setObjectName(QStringLiteral("CommentList"));
     m_list->setFrameShape(QFrame::NoFrame);
     m_list->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -77,7 +105,12 @@ CommentsPanel::CommentsPanel(QWidget *parent)
     m_list->setIconSize(QSize(16, 16));
     m_list->setUniformItemSizes(false);
     m_list->setContextMenuPolicy(Qt::CustomContextMenu);
-    stack->addWidget(m_list);
+    m_list->setAccessibleName(tr("Comments"));
+    listLayout->addWidget(m_list, 1);
+    stack->addWidget(listPage);
+    auto *deleteShortcut = new QShortcut(QKeySequence::Delete, m_list);
+    deleteShortcut->setContext(Qt::WidgetShortcut);
+    connect(deleteShortcut, &QShortcut::activated, this, &CommentsPanel::deleteSelected);
 
     m_emptyState = new QWidget(this);
     auto *emptyLayout = new QVBoxLayout(m_emptyState);
@@ -85,12 +118,17 @@ CommentsPanel::CommentsPanel(QWidget *parent)
     emptyLayout->setSpacing(10);
     emptyLayout->addStretch(1);
 
-    auto *glyph = new QLabel(m_emptyState);
-    glyph->setAlignment(Qt::AlignCenter);
-    glyph->setPixmap(Theme::instance()
-                         .icon(QStringLiteral("comment"), Theme::instance().palette().textMuted)
-                         .pixmap(32, 32));
-    emptyLayout->addWidget(glyph);
+    m_glyph = new QLabel(m_emptyState);
+    m_glyph->setAlignment(Qt::AlignCenter);
+    const auto retint = [this] {
+        m_glyph->setPixmap(Theme::instance()
+                               .icon(QStringLiteral("comment"),
+                                     Theme::instance().palette().textMuted)
+                               .pixmap(32, 32));
+    };
+    retint();
+    connect(&Theme::instance(), &Theme::changed, this, retint);
+    emptyLayout->addWidget(m_glyph);
 
     auto *heading = new QLabel(tr("No comments yet"), m_emptyState);
     heading->setObjectName(QStringLiteral("PanelTitle"));
@@ -125,10 +163,12 @@ CommentsPanel::CommentsPanel(QWidget *parent)
         m_list->setCurrentItem(item);
 
         QMenu menu(this);
-        menu.addAction(icon(QStringLiteral("comment")), tr("Edit note…"), this,
-                       &CommentsPanel::editSelected);
-        menu.addAction(icon(QStringLiteral("trash")), tr("Delete"), this,
-                       &CommentsPanel::deleteSelected);
+        QAction *edit = menu.addAction(icon(QStringLiteral("comment")), tr("Edit note…"), this,
+                                       &CommentsPanel::editSelected);
+        edit->setShortcut(QKeySequence(Qt::Key_F2));
+        QAction *remove = menu.addAction(icon(QStringLiteral("trash")), tr("Delete"), this,
+                                         &CommentsPanel::deleteSelected);
+        remove->setShortcut(QKeySequence::Delete);
         menu.exec(m_list->viewport()->mapToGlobal(at));
     });
 
@@ -205,7 +245,11 @@ void CommentsPanel::rebuild()
     }
 
     m_emptyState->setVisible(m_list->count() == 0);
-    m_list->setVisible(m_list->count() > 0);
+    m_list->parentWidget()->setVisible(m_list->count() > 0);
+    m_summary->setText(tr("%n comment(s)", nullptr, m_list->count()));
+    m_filter->setVisible(m_list->count() > 6);
+    if (!m_filter->text().isEmpty())
+        Q_EMIT m_filter->textChanged(m_filter->text());
 
     if (previous != 0) {
         for (int row = 0; row < m_list->count(); ++row) {

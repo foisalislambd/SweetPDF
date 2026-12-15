@@ -11,8 +11,12 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QRegularExpression>
 #include <QPushButton>
 #include <QSpinBox>
+#include <QFileInfo>
+#include <QImageWriter>
+#include <QSettings>
 #include <QStandardPaths>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -57,7 +61,13 @@ ExportImagesDialog::ExportImagesDialog(int pageCount, int currentPage,
 
     auto *folderRow = new QHBoxLayout;
     m_directory = new QLineEdit(this);
-    m_directory->setText(QStandardPaths::writableLocation(QStandardPaths::PicturesLocation));
+    const QSettings settings;
+    QString folder = settings.value(QStringLiteral("exportImages/folder")).toString();
+    if (folder.isEmpty() || !QFileInfo(folder).isDir())
+        folder = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+    if (folder.isEmpty())
+        folder = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+    m_directory->setText(folder);
     folderRow->addWidget(m_directory, 1);
     auto *browse = new QToolButton(this);
     browse->setIcon(icon(QStringLiteral("folder")));
@@ -69,15 +79,30 @@ ExportImagesDialog::ExportImagesDialog(int pageCount, int currentPage,
     form->addRow(tr("File name:"), m_baseName);
 
     m_format = new QComboBox(this);
-    m_format->addItem(tr("PNG (lossless)"), QStringLiteral("png"));
-    m_format->addItem(tr("JPEG (smaller)"), QStringLiteral("jpg"));
-    m_format->addItem(tr("TIFF"), QStringLiteral("tiff"));
-    m_format->addItem(tr("WebP"), QStringLiteral("webp"));
+    // Only offer formats this Qt build can actually write; offering TIFF or
+    // WebP without the image plugin just fails at export time.
+    const QList<QByteArray> writable = QImageWriter::supportedImageFormats();
+    const struct {
+        const char *label;
+        const char *code;
+    } formats[] = { { "PNG (lossless)", "png" }, { "JPEG (smaller)", "jpg" },
+                    { "TIFF", "tiff" },          { "WebP", "webp" },
+                    { "BMP", "bmp" } };
+    for (const auto &format : formats) {
+        if (writable.contains(QByteArray(format.code)))
+            m_format->addItem(tr(format.label), QString::fromLatin1(format.code));
+    }
+    if (m_format->count() == 0)
+        m_format->addItem(tr("PNG (lossless)"), QStringLiteral("png"));
+    const int savedFormat =
+        m_format->findData(settings.value(QStringLiteral("exportImages/format")).toString());
+    if (savedFormat >= 0)
+        m_format->setCurrentIndex(savedFormat);
     form->addRow(tr("Format:"), m_format);
 
     m_dpi = new QSpinBox(this);
     m_dpi->setRange(36, 900);
-    m_dpi->setValue(150);
+    m_dpi->setValue(qBound(36, settings.value(QStringLiteral("exportImages/dpi"), 150).toInt(), 900));
     m_dpi->setSingleStep(6);
     m_dpi->setSuffix(tr(" dpi"));
     form->addRow(tr("Resolution:"), m_dpi);
@@ -93,7 +118,13 @@ ExportImagesDialog::ExportImagesDialog(int pageCount, int currentPage,
     buttons->button(QDialogButtonBox::Ok)->setText(tr("Export"));
     layout->addWidget(buttons);
 
-    connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::accepted, this, [this] {
+        QSettings saved;
+        saved.setValue(QStringLiteral("exportImages/folder"), directory());
+        saved.setValue(QStringLiteral("exportImages/format"), format());
+        saved.setValue(QStringLiteral("exportImages/dpi"), dpi());
+        accept();
+    });
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
     connect(browse, &QToolButton::clicked, this, &ExportImagesDialog::chooseDirectory);
     connect(m_scope, &QComboBox::currentIndexChanged, this, [this](int index) {
@@ -104,6 +135,8 @@ ExportImagesDialog::ExportImagesDialog(int pageCount, int currentPage,
     });
     connect(m_range, &QLineEdit::textChanged, this, &ExportImagesDialog::updateEstimate);
     connect(m_dpi, &QSpinBox::valueChanged, this, &ExportImagesDialog::updateEstimate);
+    connect(m_directory, &QLineEdit::textChanged, this, &ExportImagesDialog::updateEstimate);
+    connect(m_baseName, &QLineEdit::textChanged, this, &ExportImagesDialog::updateEstimate);
 
     updateEstimate();
 }
@@ -122,17 +155,35 @@ void ExportImagesDialog::updateEstimate()
     // Rough guide only, but enough to stop someone exporting 400 pages at 600 dpi
     // by accident.
     const qreal megapixels = qreal(m_dpi->value() * m_dpi->value()) * 8.5 * 11.0 / 1'000'000.0;
-    m_estimate->setText(tr("%n file(s), roughly %1 megapixels each.", nullptr, count)
-                            .arg(megapixels, 0, 'f', 1));
+
+    QString problem;
+    if (count == 0)
+        problem = tr("No pages match. Type a range such as 1-4, 8, odd or even.");
+    else if (directory().trimmed().isEmpty() || !QFileInfo(directory().trimmed()).isDir())
+        problem = tr("Choose a folder that exists.");
+    else if (!QFileInfo(directory().trimmed()).isWritable())
+        problem = tr("That folder is not writable.");
+
+    if (auto *buttons = findChild<QDialogButtonBox *>())
+        buttons->button(QDialogButtonBox::Ok)->setEnabled(problem.isEmpty());
+    m_estimate->setText(problem.isEmpty()
+                            ? tr("%n file(s), roughly %1 megapixels each.", nullptr, count)
+                                  .arg(megapixels, 0, 'f', 1)
+                            : problem);
 }
 
 QList<int> ExportImagesDialog::pages() const
 {
     switch (m_scope->currentIndex()) {
     case CurrentPage:
-        return { m_currentPage };
+        return (m_currentPage >= 0 && m_currentPage < m_pageCount) ? QList<int>{ m_currentPage }
+                                                                    : QList<int>{};
     case CustomRange:
-        return parsePageRange(m_range->text(), m_pageCount);
+        // Empty custom text must not fall through to parsePageRange's
+        // empty-means-all rule and export the whole document by accident.
+        return m_range->text().trimmed().isEmpty()
+            ? QList<int>{}
+            : parsePageRange(m_range->text(), m_pageCount);
     default:
         return parsePageRange(QString(), m_pageCount);
     }
@@ -140,12 +191,17 @@ QList<int> ExportImagesDialog::pages() const
 
 QString ExportImagesDialog::directory() const
 {
-    return m_directory->text();
+    return m_directory->text().trimmed();
 }
 
 QString ExportImagesDialog::baseName() const
 {
-    const QString name = m_baseName->text().trimmed();
+    QString name = m_baseName->text().trimmed();
+    // The name becomes part of every output path, so separators and other
+    // characters filesystems reject must not survive into it.
+    name.replace(QRegularExpression(QStringLiteral("[/\\\\:*?\"<>|]")), QStringLiteral("-"));
+    while (name.endsWith(QLatin1Char('.')) || name.endsWith(QLatin1Char(' ')))
+        name.chop(1);
     return name.isEmpty() ? QStringLiteral("page") : name;
 }
 

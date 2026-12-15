@@ -3,6 +3,7 @@
 #include <QList>
 #include <QWidget>
 
+class QLineEdit;
 class QTreeWidget;
 class QTreeWidgetItem;
 class QPushButton;
@@ -36,6 +37,7 @@ private:
     void moveBookmark(int delta);
 
     QTreeWidget *m_tree = nullptr;
+    QLineEdit *m_filter = nullptr;
     QWidget *m_emptyState = nullptr;
     QPushButton *m_addButton = nullptr;
     sweet::core::DocumentSession *m_session = nullptr;

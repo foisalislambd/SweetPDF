@@ -30,6 +30,8 @@ public:
 private:
     void updateWarning();
 
+    bool m_alreadyEncrypted = false;
+
     QCheckBox *m_encrypt = nullptr;
     QComboBox *m_strength = nullptr;
     QLineEdit *m_userPassword = nullptr;

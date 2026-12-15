@@ -106,6 +106,7 @@ private:
     QString m_fontFamily;
     qreal m_basePointSize = 10.0;
     mutable QHash<QString, QIcon> m_iconCache;
+    bool m_applied = false;
 };
 
 /// Shorthand for Theme::instance().palette(). Deliberately not named palette():

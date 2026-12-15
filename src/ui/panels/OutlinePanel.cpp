@@ -6,14 +6,20 @@
 
 #include <QAction>
 #include <QFont>
+#include <QSet>
 #include <QInputDialog>
 #include <QLineEdit>
+#include <QHBoxLayout>
 #include <QLabel>
+#include <QLineEdit>
+#include <QShortcut>
 #include <QMenu>
 #include <QPushButton>
 #include <QStackedWidget>
 #include <QTreeWidget>
 #include <QVBoxLayout>
+
+#include <functional>
 
 namespace sweet::ui {
 namespace {
@@ -56,13 +62,57 @@ OutlinePanel::OutlinePanel(QWidget *parent)
     auto *stack = new QStackedWidget(this);
     layout->addWidget(stack);
 
-    m_tree = new QTreeWidget(stack);
+    auto *treePage = new QWidget(stack);
+    auto *treeLayout = new QVBoxLayout(treePage);
+    treeLayout->setContentsMargins(0, 0, 0, 0);
+    treeLayout->setSpacing(0);
+    m_filter = new QLineEdit(treePage);
+    m_filter->setPlaceholderText(tr("Filter bookmarks…"));
+    m_filter->setClearButtonEnabled(true);
+    m_filter->setAccessibleName(tr("Filter bookmarks"));
+    treeLayout->addWidget(m_filter);
+    auto *expandRow = new QHBoxLayout;
+    expandRow->setContentsMargins(8, 2, 8, 2);
+    auto *expandAll = new QPushButton(tr("Expand all"), treePage);
+    auto *collapseAll = new QPushButton(tr("Collapse all"), treePage);
+    expandRow->addWidget(expandAll);
+    expandRow->addWidget(collapseAll);
+    treeLayout->addLayout(expandRow);
+
+    m_tree = new QTreeWidget(treePage);
+    m_tree->setColumnCount(2);
     m_tree->setHeaderHidden(true);
+    m_tree->setAccessibleName(tr("Bookmarks"));
     m_tree->setIndentation(14);
     m_tree->setAnimated(true);
     m_tree->setExpandsOnDoubleClick(false);
     m_tree->setUniformRowHeights(true);
-    stack->addWidget(m_tree);
+    treeLayout->addWidget(m_tree, 1);
+    stack->addWidget(treePage);
+    connect(expandAll, &QPushButton::clicked, m_tree, &QTreeWidget::expandAll);
+    connect(collapseAll, &QPushButton::clicked, m_tree, &QTreeWidget::collapseAll);
+    connect(m_filter, &QLineEdit::textChanged, this, [this](const QString &text) {
+        const std::function<bool(QTreeWidgetItem *)> apply =
+            [this, &text, &apply](QTreeWidgetItem *item) {
+                bool childMatches = false;
+                for (int index = 0; index < item->childCount(); ++index)
+                    childMatches = apply(item->child(index)) || childMatches;
+                const bool match = text.isEmpty()
+                    || item->text(0).contains(text, Qt::CaseInsensitive) || childMatches;
+                item->setHidden(!match);
+                if (!text.isEmpty() && childMatches)
+                    item->setExpanded(true);
+                return match;
+            };
+        for (int index = 0; index < m_tree->topLevelItemCount(); ++index)
+            apply(m_tree->topLevelItem(index));
+    });
+    auto *renameShortcut = new QShortcut(QKeySequence(Qt::Key_F2), m_tree);
+    renameShortcut->setContext(Qt::WidgetShortcut);
+    connect(renameShortcut, &QShortcut::activated, this, &OutlinePanel::renameBookmark);
+    auto *deleteShortcut = new QShortcut(QKeySequence::Delete, m_tree);
+    deleteShortcut->setContext(Qt::WidgetShortcut);
+    connect(deleteShortcut, &QShortcut::activated, this, &OutlinePanel::removeBookmark);
 
     m_emptyState = makeEmptyState(tr("No bookmarks"),
                                   tr("Bookmark the page you are reading. Entries you add are "
@@ -227,8 +277,11 @@ void OutlinePanel::appendNodes(QTreeWidgetItem *parent, const QList<core::Outlin
         if (node.color.isValid())
             item->setForeground(0, node.color);
 
-        if (node.pageIndex >= 0)
+        if (node.pageIndex >= 0) {
             item->setToolTip(0, tr("Page %1").arg(node.pageIndex + 1));
+            item->setText(1, QString::number(node.pageIndex + 1));
+            item->setTextAlignment(1, Qt::AlignRight | Qt::AlignVCenter);
+        }
 
         if (parent)
             parent->addChild(item);
@@ -242,17 +295,53 @@ void OutlinePanel::appendNodes(QTreeWidgetItem *parent, const QList<core::Outlin
 
 void OutlinePanel::rebuild()
 {
+    // Remember which branches were open and what was selected, so an edit
+    // elsewhere does not collapse the tree under the reader.
+    QSet<QString> expandedPaths;
+    const std::function<void(QTreeWidgetItem *)> collect =
+        [this, &expandedPaths, &collect](QTreeWidgetItem *item) {
+            if (item->isExpanded()) {
+                QStringList key;
+                for (int step : pathOf(item))
+                    key << QString::number(step);
+                expandedPaths.insert(key.join(QLatin1Char('/')));
+            }
+            for (int index = 0; index < item->childCount(); ++index)
+                collect(item->child(index));
+        };
+    for (int index = 0; index < m_tree->topLevelItemCount(); ++index)
+        collect(m_tree->topLevelItem(index));
+    const QList<int> selectedPath = pathOf(m_tree->currentItem());
+
     m_tree->clear();
 
-    auto *stack = qobject_cast<QStackedWidget *>(m_tree->parentWidget());
+    auto *stack = qobject_cast<QStackedWidget *>(m_tree->parentWidget()->parentWidget());
     const bool hasOutline = m_session && m_session->document()
         && !m_session->document()->outline().isEmpty();
 
-    if (hasOutline)
+    if (hasOutline) {
         appendNodes(nullptr, m_session->document()->outline(), {});
+        m_tree->resizeColumnToContents(1);
+        const std::function<void(QTreeWidgetItem *)> restore =
+            [this, &expandedPaths, &selectedPath, &restore](QTreeWidgetItem *item) {
+                QStringList key;
+                for (int step : pathOf(item))
+                    key << QString::number(step);
+                if (expandedPaths.contains(key.join(QLatin1Char('/'))))
+                    item->setExpanded(true);
+                if (!selectedPath.isEmpty() && pathOf(item) == selectedPath)
+                    m_tree->setCurrentItem(item);
+                for (int index = 0; index < item->childCount(); ++index)
+                    restore(item->child(index));
+            };
+        for (int index = 0; index < m_tree->topLevelItemCount(); ++index)
+            restore(m_tree->topLevelItem(index));
+        if (!m_filter->text().isEmpty())
+            Q_EMIT m_filter->textChanged(m_filter->text());
+    }
 
     if (stack)
-        stack->setCurrentWidget(hasOutline ? static_cast<QWidget *>(m_tree) : m_emptyState);
+        stack->setCurrentIndex(hasOutline ? 0 : 1);
 
     const bool pdf = m_session && m_session->isLoaded() && m_session->document()->isPdf();
     m_addButton->setEnabled(pdf);

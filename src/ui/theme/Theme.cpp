@@ -27,7 +27,7 @@ Palette lightPalette()
     p.text = QColor(0x2C, 0x2C, 0x2C);
     p.textMuted = QColor(0x6E, 0x6E, 0x6E);
     p.textInverted = QColor(0xFF, 0xFF, 0xFF);
-    p.accent = QColor(0x26, 0x6C, 0xE0);
+    p.accent = QColor(0x1D, 0x5F, 0xC8);
     p.accentHover = QColor(0x1B, 0x57, 0xC4);
     p.accentSoft = QColor(0xE8, 0xF0, 0xFC);
     p.hover = QColor(0xE6, 0xE7, 0xEA);
@@ -51,8 +51,8 @@ Palette darkPalette()
     p.text = QColor(0xE8, 0xE8, 0xE8);
     p.textMuted = QColor(0xA0, 0xA0, 0xA0);
     p.textInverted = QColor(0xFF, 0xFF, 0xFF);
-    p.accent = QColor(0x5B, 0x9A, 0xF5);
-    p.accentHover = QColor(0x7A, 0xAD, 0xFF);
+    p.accent = QColor(0x7A, 0xAD, 0xFF);
+    p.accentHover = QColor(0x96, 0xBE, 0xFF);
     p.accentSoft = QColor(0x2A, 0x38, 0x4F);
     p.hover = QColor(0x33, 0x33, 0x33);
     p.pressed = QColor(0x3D, 0x3D, 0x3D);
@@ -181,7 +181,7 @@ QString Theme::resolveFontFamily()
 
 void Theme::setMode(ThemeMode mode)
 {
-    if (mode == m_mode && !m_iconCache.isEmpty())
+    if (mode == m_mode && m_applied)
         return;
 
     m_mode = mode;
@@ -213,6 +213,12 @@ QIcon Theme::icon(const QString &name) const
 
 QIcon Theme::icon(const QString &name, const QColor &color) const
 {
+    // Cached like the themed icons: the comments panel asks for one per
+    // annotation, tinted with that annotation's colour, on every rebuild.
+    const QString key = name + QLatin1Char('#') + color.name(QColor::HexArgb);
+    if (const auto it = m_iconCache.constFind(key); it != m_iconCache.cend())
+        return it.value();
+
     // Every mode is painted in the requested colour. Leaving one out makes Qt
     // synthesise a washed-out stand-in, which is how an icon disappears on a
     // focused or hovered button.
@@ -221,6 +227,7 @@ QIcon Theme::icon(const QString &name, const QColor &color) const
     addVariant(result, name, color, QIcon::Disabled);
     addVariant(result, name, color, QIcon::Active);
     addVariant(result, name, color, QIcon::Selected);
+    m_iconCache.insert(key, result);
     return result;
 }
 
@@ -312,6 +319,7 @@ void Theme::apply()
     qtPalette.setColor(QPalette::Disabled, QPalette::WindowText, m_palette.textMuted);
     app->setPalette(qtPalette);
     app->setStyleSheet(styleSheet());
+    m_applied = true;
 }
 
 QString Theme::styleSheet() const
@@ -590,6 +598,34 @@ QProgressBar {
     height: 6px; text-align: center; color: transparent;
 }
 QProgressBar::chunk { background: {accent}; border-radius: 4px; }
+
+/* Keyboard focus must be visible even though the default outline is off. */
+QPushButton:focus, QToolButton:focus, QCheckBox:focus, QRadioButton:focus,
+QListView:focus, QTreeView:focus, QTabBar::tab:focus {
+    border: 1px solid {accent};
+}
+QCheckBox:focus, QRadioButton:focus { border-radius: 4px; }
+QListView::item:selected { background: {accentSoft}; color: {accent}; }
+QListView::item:hover { background: {hover}; }
+
+QToolButton#ToolChip {
+    border: 1px solid {border}; border-radius: 7px; padding: 4px 9px;
+    background: {surface}; color: {text};
+}
+QToolButton#ToolChip:hover { background: {hover}; }
+QToolButton#ToolChip:checked {
+    background: {accentSoft}; border-color: {accent}; color: {accent}; font-weight: 600;
+}
+#CommentList { background: transparent; }
+#CommentList::item { border-radius: 8px; padding: 6px; margin: 1px 4px; }
+#CommentList::item:selected { background: {accentSoft}; color: {text}; }
+#CommentList::item:hover { background: {hover}; }
+/* Signature ink is dark blue, so its preview keeps a paper-light ground in
+   both themes instead of disappearing into the dark surface. */
+#SignaturePreview {
+    background: #FFFFFF; color: #5A5A5A;
+    border: 1px solid {border}; border-radius: 8px; padding: 8px;
+}
 )");
 
     return applyTokens(sheet, m_palette, m_fontFamily, m_basePointSize);

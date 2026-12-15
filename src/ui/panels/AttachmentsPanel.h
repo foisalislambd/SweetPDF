@@ -3,7 +3,9 @@
 #include <QWidget>
 
 class QLabel;
+class QLineEdit;
 class QListWidget;
+class QPushButton;
 class QStackedLayout;
 
 namespace sweet::core {
@@ -34,6 +36,9 @@ private:
     QStackedLayout *m_stack = nullptr;
     QListWidget *m_files = nullptr;
     QLabel *m_summary = nullptr;
+    QLineEdit *m_filter = nullptr;
+    QPushButton *m_save = nullptr;
+    QLabel *m_glyph = nullptr;
 };
 
 } // namespace sweet::ui
