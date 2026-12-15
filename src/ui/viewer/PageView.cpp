@@ -1447,6 +1447,10 @@ void PageView::mousePressEvent(QMouseEvent *event)
         QPointF pagePoint;
         PageItem *item = pageAt(event->position().toPoint(), &pagePoint);
         const core::Tool tool = m_session->tool();
+        qWarning("DBG press pos=%d,%d item=%d tool=%d pagePoint=%.1f,%.1f zoom=%.2f",
+                 int(event->position().x()), int(event->position().y()),
+                 item ? item->pageIndex() : -1, int(tool), pagePoint.x(), pagePoint.y(),
+                 m_session->zoom());
 
         if (item) {
             const int pageIndex = item->pageIndex();
@@ -1753,6 +1757,9 @@ void PageView::mouseReleaseEvent(QMouseEvent *event)
             event->accept();
             return;
         }
+        qWarning("DBG release drawing strokes=%lld current=%lld tool=%d",
+                 (long long)m_strokes.size(), (long long)m_currentStroke.size(),
+                 int(m_session->tool()));
         commitPendingAnnotation();
         event->accept();
         return;
