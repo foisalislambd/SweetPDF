@@ -3966,7 +3966,7 @@ void MainWindow::replaceAllText()
     QString error;
     const bool cleared = session->applyStructuralEdit(
         tr("Remove old text"),
-        [hits](core::PdfDocument &document) {
+        [hits](core::PdfDocument &doc) {
             QList<int> pages;
             for (const Hit &hit : hits) {
                 core::AnnotationSpec mark;
@@ -3974,12 +3974,12 @@ void MainWindow::replaceAllText()
                 mark.pageIndex = hit.page;
                 mark.quads = hit.boxes;
                 mark.color = Qt::white;
-                core::annotations::add(document, mark);
+                core::annotations::add(doc, mark);
                 if (!pages.contains(hit.page))
                     pages.append(hit.page);
             }
             for (int page : pages)
-                document.applyRedactions(page);
+                doc.applyRedactions(page);
         },
         &error);
     if (!cleared) {
