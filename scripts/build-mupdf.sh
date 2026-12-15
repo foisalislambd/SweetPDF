@@ -15,6 +15,9 @@ repo="$root/mupdf"
 src="$repo/release-${version}"
 prefix="$repo/install"
 jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
+case "$jobs" in
+    ''|*[!0-9]*|0) jobs=4 ;;
+esac
 
 if [ ! -d "$repo/.git" ]; then
     git clone --branch "$version" --depth 1 https://github.com/ArtifexSoftware/mupdf.git "$repo"
@@ -25,6 +28,10 @@ if ! git -C "$repo" rev-parse -q --verify "refs/tags/${version}" >/dev/null; the
 fi
 
 if [ ! -f "$src/Makefile" ]; then
+    if [ -e "$src" ]; then
+        echo "build-mupdf: $src exists but is not a MuPDF checkout; remove it and retry" >&2
+        exit 1
+    fi
     git -C "$repo" worktree add --detach "$src" "$version"
 fi
 

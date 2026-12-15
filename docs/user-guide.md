@@ -63,7 +63,13 @@ save one out.
 **OCR** — Tools → OCR. Needs Tesseract language data (for example
 `tesseract-ocr-eng` on Debian/Ubuntu).
 
-**Export** — Images, plain text or HTML from Tools / export actions.
+**Export** — Images, plain text, HTML or Office files (Word, Excel,
+PowerPoint) from Tools / export actions. **Import Office** turns a `.docx`,
+`.xlsx` or `.pptx` into a PDF you can then annotate and save.
+
+**More tools** — Header and footer, crop, page size, deskew, compare two
+documents, batch processing, sanitize / prepare-to-share, grayscale, and
+export or remove all comments, all on the Tools tab.
 
 Nothing is written to disk until you **Save** (`Ctrl+S`). Undo with `Ctrl+Z`.
 
@@ -74,7 +80,9 @@ Nothing is written to disk until you **Save** (`Ctrl+S`). Undo with `Ctrl+Z`.
 | Open | `Ctrl+O` |
 | Save | `Ctrl+S` |
 | Find | `Ctrl+F` |
-| Undo / Redo | `Ctrl+Z` / `Ctrl+Y` |
+| Undo / Redo | `Ctrl+Z` / `Ctrl+Shift+Z` (also `Ctrl+Y` on Windows) |
+| Go to page | `Ctrl+G` |
+| Presentation | `F5` |
 | Fit page / width | `Ctrl+1` / `Ctrl+2` |
 | Navigation panel | `Ctrl+B` |
 | Properties | `Ctrl+J` |

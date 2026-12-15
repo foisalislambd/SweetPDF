@@ -9,7 +9,21 @@ from commits; this file records the changes worth knowing about as a user.
 
 ## Unreleased
 
-Everything below is in `main` and will go out with the first tagged release.
+Everything below is in `main` and will go out with the next tagged release.
+
+### Fixed
+
+- **Unicode file paths on Windows** — opening, saving, appending and
+  password-checking a PDF whose path contains non-ASCII characters failed,
+  because the path was handed to MuPDF in the Windows ANSI code page instead
+  of UTF-8. Fixed by bentstan in
+  [#5](https://github.com/foisalislambd/SweetPDF/pull/5), with a regression
+  test covering open, save, reopen and HTML export.
+- **CI and packaging hardening** — a Linux CI failure no longer cancels the
+  Windows job, apt installs survive an unreachable mirror, the release
+  checksum file no longer hashes itself, and the Windows installer puts
+  shortcuts in the all-users profile and refuses to uninstall a folder that
+  is not a SweetPDF install.
 
 ### Added
 
@@ -70,7 +84,8 @@ Everything below is in `main` and will go out with the first tagged release.
   permissions, true redaction that removes the content underneath, and
   watermarks.
 - **Conversion** — OCR to a searchable PDF through Tesseract, export pages as
-  images, plain text or HTML, printing, and compression.
+  images, plain text, HTML or Office files (Word, Excel, PowerPoint), import
+  Office files, printing, and compression.
 - **Home screen** — task tiles, a recent-files list with filtering, and a short
   guide. The ribbon and side panels are hidden while no document is open.
 - **Undo** — every edit is one step on the undo stack, including page

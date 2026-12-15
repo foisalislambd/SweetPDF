@@ -23,4 +23,8 @@ CMakeUserPresets.json
 Thumbs.db
 
 
-/mupdf
+/mupdf/
+dist/
+*.deb
+*.tar.gz
+*-setup.exe

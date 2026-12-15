@@ -28,7 +28,11 @@ permissions:
 jobs:
   gate:
     name: Decide whether to release
+    # A manual dispatch from a topic branch must never publish a release:
+    # only main is releasable, however the run was started.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       release: ${{ steps.decide.outputs.release }}
       version: ${{ steps.decide.outputs.version }}
@@ -40,6 +44,7 @@ jobs:
           # Tags are the current version. A shallow clone would not see them.
           fetch-depth: 0
           fetch-tags: true
+          persist-credentials: false
 
       - name: Compare version.md with the newest tag
         id: decide
@@ -113,6 +118,7 @@ jobs:
     needs: [gate, build]
     if: needs.gate.outputs.release == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
@@ -126,12 +132,15 @@ jobs:
         working-directory: packages
         run: |
           set -euo pipefail
-          find . -maxdepth 1 -type f -printf '%P\0' | sort -z |
+          # Exclude SHA256SUMS itself: the shell creates it before find runs,
+          # so without the exclusion it would list (and hash) itself.
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\0' | sort -z |
               xargs -0 --no-run-if-empty sha256sum > SHA256SUMS
           if [[ ! -s SHA256SUMS ]]; then
             echo "::error::no packages were downloaded, so there is nothing to release"
             exit 1
           fi
+          sha256sum --check SHA256SUMS
           cat SHA256SUMS
 
       # gh creates the tag at --target itself, so a tag only ever appears for a

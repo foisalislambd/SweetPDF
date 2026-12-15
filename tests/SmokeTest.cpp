@@ -5,7 +5,8 @@
 /// only appear once the whole stack runs together: MuPDF context misuse, empty
 /// bitmaps, layout that collapses, and stylesheet mistakes.
 ///
-/// Usage: sweetpdf_smoke <document> [screenshot.png] [--dark]
+/// Usage: sweetpdf_smoke <document> [screenshot.png] [--dark] [--welcome]
+///                       [--draw] [--tool=<id>] [--size=<width>x<height>]
 
 #include "core/pdf/PdfAnnotations.h"
 #include "core/pdf/PdfDocument.h"
@@ -55,6 +56,8 @@ bool drawCheck(sweet::ui::MainWindow *window)
         return fail("no page view to draw on") == 0;
 
     sweet::core::DocumentSession *session = view->session();
+    if (!session || !session->document())
+        return fail("the page view has no document session") == 0;
     const int before = sweet::core::annotations::onPage(*session->document(), 0).size();
 
     session->setTool(sweet::core::Tool::Draw);
@@ -96,7 +99,10 @@ bool drawCheck(sweet::ui::MainWindow *window)
     session->setTool(sweet::core::Tool::Select);
     spin(100);
     const QImage shown = view->grab().toImage();
-    const QImage expected = session->document()->page(0)->render(1.0);
+    auto firstPage = session->document()->page(0);
+    if (!firstPage)
+        return fail("the document has no first page") == 0;
+    const QImage expected = firstPage->render(1.0);
     if (shown.isNull() || expected.isNull())
         return false;
 
@@ -142,6 +148,12 @@ int main(int argc, char *argv[])
     QApplication::setOrganizationName(QStringLiteral("SweetPDFTest"));
 
     const QStringList arguments = QApplication::arguments();
+    if (arguments.contains(QStringLiteral("--help"))
+        || arguments.contains(QStringLiteral("-h"))) {
+        std::printf("usage: sweetpdf_smoke <document> [screenshot.png] [--dark] "
+                    "[--welcome] [--draw] [--tool=<id>] [--size=<width>x<height>]\n");
+        return 0;
+    }
     if (arguments.size() < 2)
         return fail("usage: sweetpdf_smoke <document> [screenshot.png]");
 
@@ -166,12 +178,24 @@ int main(int argc, char *argv[])
             }
             continue;
         }
-        if (argument.startsWith(QLatin1String("--")))
+        if (argument == QLatin1String("--dark") || argument == QLatin1String("--welcome")
+            || argument == QLatin1String("--draw"))
             continue;
+        // An unknown option is a typo (say --drak), and silently ignoring it
+        // would produce a passing test of the wrong thing.
+        if (argument.startsWith(QLatin1String("--"))) {
+            std::fprintf(stderr, "smoke: unknown option %s\n", qUtf8Printable(argument));
+            return 1;
+        }
         if (documentPath.isEmpty())
             documentPath = argument;
         else if (screenshotPath.isEmpty())
             screenshotPath = argument;
+        else {
+            std::fprintf(stderr, "smoke: unexpected extra argument %s\n",
+                         qUtf8Printable(argument));
+            return 1;
+        }
     }
     if (documentPath.isEmpty())
         return fail("usage: sweetpdf_smoke <document> [screenshot.png] [--dark]");
@@ -183,6 +207,8 @@ int main(int argc, char *argv[])
             return fail("the document reports no pages");
 
         auto page = document->page(0);
+        if (!page)
+            return fail("the document has no first page");
         const QImage bitmap = page->render(1.5);
         if (bitmap.isNull())
             return fail("rendering the first page produced a null image");

@@ -57,7 +57,7 @@ True re-flow of existing font runs is on the roadmap.
 | Render, text, annotations, redaction | MuPDF (AGPL → project is AGPL) |
 | Page tree, encryption, signatures | MuPDF |
 | OCR | Tesseract + Leptonica |
-| Local prefs / recent | SQLite / QSettings |
+| Local prefs / recent | QSettings |
 
 ## Data flow (page on screen)
 

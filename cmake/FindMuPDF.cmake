@@ -65,7 +65,7 @@ if(MuPDF_FOUND AND NOT TARGET MuPDF::MuPDF)
     # it vendors (mujs, lcms) and expects the codecs from the system. Linking
     # them is harmless for a shared libmupdf that already pulls the same
     # libraries in, and it is required for the static 1.28 build.
-    foreach(_dep freetype harfbuzz jpeg openjp2 jbig2dec z brotlidec brotlienc brotlicommon)
+    foreach(_dep freetype harfbuzz jpeg openjp2 jbig2dec z brotlidec brotlienc brotlicommon sqlite3)
         find_library(_mupdf_dep_${_dep} NAMES ${_dep})
         if(_mupdf_dep_${_dep})
             list(APPEND _mupdf_link_libs "${_mupdf_dep_${_dep}}")

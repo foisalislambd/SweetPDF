@@ -5,9 +5,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        Please check the [roadmap](https://github.com/foisalislambd/sweetPDF#roadmap)
-        first - real text editing, cryptographic signatures, Office conversion
-        and the attachments and layers panels are already planned. If your idea
+        Please check the [roadmap](https://github.com/foisalislambd/SweetPDF#roadmap)
+        first - real text re-flow and creating cryptographic signatures are
+        already planned. If your idea
         is one of those, say so and tell us how you would use it; that helps
         with ordering the work.
 

@@ -16,6 +16,7 @@ set(CPACK_PACKAGE_HOMEPAGE_URL "${PROJECT_HOMEPAGE_URL}")
 set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_SOURCE_DIR}/LICENSE")
 set(CPACK_PACKAGE_INSTALL_DIRECTORY "SweetPDF")
 set(CPACK_STRIP_FILES ON)
+set(CPACK_PACKAGE_CHECKSUM SHA256)
 
 # Architecture in the file name matters here: the same release carries x86_64 and
 # arm64 builds, and a user downloading the wrong one gets a confusing failure.
@@ -39,6 +40,10 @@ else()
     set(CPACK_DEBIAN_PACKAGE_MAINTAINER "SweetPDF contributors")
     set(CPACK_DEBIAN_PACKAGE_SECTION "graphics")
     set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+    # OCR needs language data, which no linked library pulls in. Recommend
+    # (not depend on) English so OCR works out of the box while users who
+    # only read other languages are not forced to install it.
+    set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "tesseract-ocr-eng")
     set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
 
     # Refresh the desktop and icon caches, so the menu entry appears on install

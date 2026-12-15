@@ -2,9 +2,10 @@
 #
 # This is a reusable workflow: `ci.yml` calls it to check pushes and pull
 # requests, `release.yml` calls it with the version of the release it is about to
-# publish. Everything lives in one matrix job on purpose - `fail-fast: true` then
-# cancels the still-running platforms the moment one of them fails, so a broken
-# build never burns minutes and never reaches the release job.
+# publish. `fail-fast: false` on purpose: a Linux failure must not cancel the
+# Windows job (or the other way round), because the cancelled platform is
+# exactly the result a reviewer then cannot see. The release job still only
+# runs when every platform succeeded.
 
 name: Build
 
@@ -33,8 +34,9 @@ jobs:
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           # Ubuntu 26.04 is the oldest image whose MuPDF (1.27) has the APIs the
@@ -58,10 +60,14 @@ jobs:
     steps:
       - name: Check out the sources
         uses: actions/checkout@v7
+        with:
+          # Nothing here pushes, so do not leave the token in .git/config for
+          # later steps (or a compromised dependency) to read.
+          persist-credentials: false
 
       - name: Install the Linux toolchain and libraries
         if: runner.os == 'Linux'
-        timeout-minutes: 10
+        timeout-minutes: 15
         shell: bash
         run: |
           # Same packages as before. GitHub's Ubuntu runners try
@@ -73,18 +79,32 @@ jobs:
             printf '%s\n' 'https://mirrors.edge.kernel.org/ubuntu/	priority:1' \
               | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
           fi
+          # ForceIPv4: the runners have no IPv6 route, and apt otherwise
+          # tries the mirror's AAAA record first and dies with "Network is
+          # unreachable" instead of falling back (seen 2026-12-15).
           printf '%s\n' 'Acquire::Retries "2";' 'Acquire::http::Timeout "20";' \
-            'Acquire::https::Timeout "20";' \
+            'Acquire::https::Timeout "20";' 'Acquire::ForceIPv4 "true";' \
             | sudo tee /etc/apt/apt.conf.d/99-sweetpdf-timeout >/dev/null
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y \
-            build-essential cmake ninja-build pkg-config file \
-            qt6-base-dev qt6-base-dev-tools qt6-svg-dev qt6-qpa-plugins \
-            libmupdf-dev libfreetype-dev libharfbuzz-dev libjpeg-dev \
-            libopenjp2-7-dev libjbig2dec0-dev libgumbo-dev libmujs-dev \
-            zlib1g-dev libsqlite3-dev libtesseract-dev libleptonica-dev \
-            tesseract-ocr-eng \
-            libgl1-mesa-dev libxkbcommon-dev ghostscript
+          install_packages() {
+            sudo apt-get update && sudo apt-get install --no-install-recommends -y \
+              build-essential cmake ninja-build pkg-config file \
+              qt6-base-dev qt6-base-dev-tools qt6-svg-dev qt6-qpa-plugins \
+              libmupdf-dev libfreetype-dev libharfbuzz-dev libjpeg-dev \
+              libopenjp2-7-dev libjbig2dec0-dev libgumbo-dev libmujs-dev \
+              zlib1g-dev libsqlite3-dev libtesseract-dev libleptonica-dev \
+              tesseract-ocr-eng \
+              libgl1-mesa-dev libxkbcommon-dev ghostscript
+          }
+          if ! install_packages; then
+            # One mirror being unreachable should not fail the whole build:
+            # retry once against the canonical archive before giving up.
+            echo "::warning::apt failed via mirrors.edge.kernel.org; retrying via archive.ubuntu.com"
+            if [ -f /etc/apt/apt-mirrors.txt ]; then
+              printf '%s\n' 'https://archive.ubuntu.com/ubuntu/\tpriority:1' \
+                | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+            fi
+            install_packages
+          fi
 
       - name: Install the MSYS2 toolchain and libraries
         if: runner.os == 'Windows'
@@ -118,7 +138,7 @@ jobs:
       - name: Test
         env:
           QT_QPA_PLATFORM: offscreen
-        run: ctest --test-dir build --output-on-failure
+        run: ctest --test-dir build --output-on-failure --timeout 600
 
       # A crash inside a test tells us nothing on its own, and the interesting
       # ones have only ever appeared on this runner. Re-run the smoke test under
@@ -161,10 +181,12 @@ jobs:
 
           # Refuse to ship a folder the deploy step left incomplete: an installer
           # that produces an unstartable program is worse than a failed build.
-          for required in sweetpdf.exe Qt6Core.dll Qt6Widgets.dll; do
+          for required in sweetpdf.exe Qt6Core.dll Qt6Gui.dll Qt6Widgets.dll \
+              platforms/qwindows.dll; do
             test -f "$stage/$required" || { echo "::error::$required missing from $stage"; exit 1; }
           done
           test -d "$stage/platforms" || { echo "::error::no Qt platform plugins in $stage"; exit 1; }
+          test -f "$stage/platforms/qwindows.dll" || { echo "::error::qwindows platform plugin missing from $stage"; exit 1; }
 
           mkdir -p build
           base="sweetpdf-${{ inputs.version }}-windows-${{ matrix.arch }}"
