@@ -4,6 +4,7 @@
 #include <QList>
 #include <QPolygonF>
 #include <QRectF>
+#include <QtGlobal>
 
 namespace sweet::ui {
 
@@ -37,8 +38,20 @@ struct PageOverlay
     {
         return selection.isEmpty() && matches.isEmpty() && activeMatch.isNull()
             && selectedAnnotation.isNull() && extraSelected.isEmpty() && strokes.isEmpty()
-            && pendingShape.isNull()
-            && pendingShapeKind == PendingShape::None;
+            && pendingShape.isNull() && pendingShapeKind == PendingShape::None;
+    }
+
+    bool operator==(const PageOverlay &other) const
+    {
+        return selection == other.selection && matches == other.matches
+            && activeMatch == other.activeMatch
+            && selectedAnnotation == other.selectedAnnotation
+            && extraSelected == other.extraSelected && strokes == other.strokes
+            && pendingShape == other.pendingShape
+            && pendingLineStart == other.pendingLineStart
+            && pendingLineEnd == other.pendingLineEnd
+            && pendingShapeKind == other.pendingShapeKind && toolColor == other.toolColor
+            && qFuzzyCompare(toolWidth, other.toolWidth);
     }
 };
 

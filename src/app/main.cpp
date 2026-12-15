@@ -8,6 +8,10 @@
 
 int main(int argc, char *argv[])
 {
+    // Fractional display scaling (125%, 150%) should scale by exactly that,
+    // not round to a whole factor and blur or shrink the page.
+    QApplication::setHighDpiScaleFactorRoundingPolicy(
+        Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("SweetPDF"));
     QApplication::setApplicationDisplayName(QStringLiteral("SweetPDF"));

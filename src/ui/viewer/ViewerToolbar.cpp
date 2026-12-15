@@ -3,6 +3,7 @@
 #include "ui/theme/Theme.h"
 #include "ui/viewer/PageView.h"
 
+#include <QButtonGroup>
 #include <QComboBox>
 #include <QEvent>
 #include <QFrame>
@@ -40,6 +41,12 @@ ViewerToolbar::ViewerToolbar(PageView *view)
 
     QToolButton *select = addButton(QStringLiteral("cursor"), tr("Select (V)"), true);
     QToolButton *hand = addButton(QStringLiteral("hand"), tr("Pan (H)"), true);
+    // Exclusive, so clicking the already-active tool cannot uncheck both and
+    // leave the bar showing no pointer mode at all.
+    auto *pointerGroup = new QButtonGroup(this);
+    pointerGroup->setExclusive(true);
+    pointerGroup->addButton(select);
+    pointerGroup->addButton(hand);
     select->setChecked(session->tool() == core::Tool::Select);
     hand->setChecked(session->tool() == core::Tool::Hand);
     connect(select, &QToolButton::clicked, session,
@@ -66,6 +73,8 @@ ViewerToolbar::ViewerToolbar(PageView *view)
     m_zoomBox->setEditable(true);
     m_zoomBox->setInsertPolicy(QComboBox::NoInsert);
     m_zoomBox->setFixedWidth(84);
+    m_zoomBox->setAccessibleName(tr("Zoom level"));
+    m_zoomBox->setToolTip(tr("Zoom level — type a percentage and press Enter"));
     for (const int preset : zoomPresets)
         m_zoomBox->addItem(QStringLiteral("%1%").arg(preset), preset / 100.0);
     row->addWidget(m_zoomBox);
@@ -83,6 +92,8 @@ ViewerToolbar::ViewerToolbar(PageView *view)
             return;
         QString text = m_zoomBox->currentText();
         text.remove(QLatin1Char('%'));
+        // Many locales write 125,5 for what toDouble only accepts as 125.5.
+        text.replace(QLatin1Char(','), QLatin1Char('.'));
         bool ok = false;
         const double percent = text.trimmed().toDouble(&ok);
         if (ok && percent > 0)
@@ -101,17 +112,17 @@ ViewerToolbar::ViewerToolbar(PageView *view)
     row->addWidget(m_fitDivider);
     row->addSpacing(4);
 
-    QToolButton *fitPage = addButton(QStringLiteral("fit-page"), tr("Fit page"), false);
+    QToolButton *fitPage = addButton(QStringLiteral("fit-page"), tr("Fit page (Ctrl+1)"), false);
     connect(fitPage, &QToolButton::clicked, view, &PageView::fitPage);
     m_fitButtons.append(fitPage);
 
-    QToolButton *fitWidth = addButton(QStringLiteral("fit-width"), tr("Fit width"), false);
+    QToolButton *fitWidth = addButton(QStringLiteral("fit-width"), tr("Fit width (Ctrl+2)"), false);
     connect(fitWidth, &QToolButton::clicked, view, &PageView::fitWidth);
     m_fitButtons.append(fitWidth);
 
-    QToolButton *layoutButton = addButton(QStringLiteral("continuous"), tr("Page layout"), false);
-    connect(layoutButton, &QToolButton::clicked, session, [session] {
-        // Cycles through the layouts most people switch between.
+    m_layoutButton = addButton(QStringLiteral("continuous"), tr("Page layout"), false);
+    connect(m_layoutButton, &QToolButton::clicked, session, [session] {
+        // Cycles through every layout, in reading order.
         switch (session->layout()) {
         case core::PageLayout::Continuous:
             session->setLayout(core::PageLayout::SinglePage);
@@ -119,33 +130,54 @@ ViewerToolbar::ViewerToolbar(PageView *view)
         case core::PageLayout::SinglePage:
             session->setLayout(core::PageLayout::TwoPage);
             break;
+        case core::PageLayout::TwoPage:
+            session->setLayout(core::PageLayout::TwoPageContinuous);
+            break;
         default:
             session->setLayout(core::PageLayout::Continuous);
             break;
         }
     });
     connect(session, &core::DocumentSession::layoutChanged, this,
-            [layoutButton](core::PageLayout layout) {
-                switch (layout) {
-                case core::PageLayout::SinglePage:
-                    layoutButton->setIcon(icon(QStringLiteral("single-page")));
-                    break;
-                case core::PageLayout::TwoPage:
-                case core::PageLayout::TwoPageContinuous:
-                    layoutButton->setIcon(icon(QStringLiteral("two-page")));
-                    break;
-                default:
-                    layoutButton->setIcon(icon(QStringLiteral("continuous")));
-                    break;
-                }
-            });
-    m_fitButtons.append(layoutButton);
+            [this] { syncLayoutButton(); });
+    // addButton's theme handler would reset this icon to "continuous"; the
+    // layout-aware sync runs after it because it was connected later.
+    connect(&Theme::instance(), &Theme::changed, this, [this] { syncLayoutButton(); });
+    syncLayoutButton();
+    m_fitButtons.append(m_layoutButton);
 
     connect(session, &core::DocumentSession::zoomChanged, this, &ViewerToolbar::syncZoomBox);
     syncZoomBox(session->zoom());
 
     view->viewport()->installEventFilter(this);
     reposition();
+}
+
+void ViewerToolbar::syncLayoutButton()
+{
+    if (!m_layoutButton)
+        return;
+    QString name = QStringLiteral("continuous");
+    QString label = tr("Page layout: continuous scrolling. Click to change.");
+    switch (m_view->session()->layout()) {
+    case core::PageLayout::SinglePage:
+        name = QStringLiteral("single-page");
+        label = tr("Page layout: single page. Click to change.");
+        break;
+    case core::PageLayout::TwoPage:
+        name = QStringLiteral("two-page");
+        label = tr("Page layout: two pages. Click to change.");
+        break;
+    case core::PageLayout::TwoPageContinuous:
+        name = QStringLiteral("two-page");
+        label = tr("Page layout: two pages, continuous. Click to change.");
+        break;
+    case core::PageLayout::Continuous:
+        break;
+    }
+    m_layoutButton->setIcon(icon(name));
+    m_layoutButton->setToolTip(label);
+    m_layoutButton->setAccessibleName(label);
 }
 
 QToolButton *ViewerToolbar::addButton(const QString &iconName, const QString &tooltip,
@@ -155,9 +187,11 @@ QToolButton *ViewerToolbar::addButton(const QString &iconName, const QString &to
     button->setIcon(icon(iconName));
     button->setIconSize(QSize(18, 18));
     button->setToolTip(tooltip);
+    button->setAccessibleName(tooltip);
     button->setCheckable(checkable);
     button->setAutoRaise(true);
-    button->setFocusPolicy(Qt::NoFocus);
+    // Keyboard reachable: NoFocus made every control here mouse-only.
+    button->setFocusPolicy(Qt::TabFocus);
     connect(&Theme::instance(), &Theme::changed, button,
             [button, iconName] { button->setIcon(icon(iconName)); });
     layout()->addWidget(button);
@@ -204,7 +238,11 @@ void ViewerToolbar::reposition()
         hint = sizeHint();
     }
 
-    move(area.center().x() - hint.width() / 2, area.bottom() - hint.height() - bottomMargin);
+    const int x = qBound(0, area.center().x() - hint.width() / 2,
+                         qMax(0, area.width() - hint.width()));
+    const int y = qBound(0, area.bottom() - hint.height() - bottomMargin,
+                         qMax(0, area.height() - hint.height()));
+    move(x, y);
     resize(hint);
     raise();
 }

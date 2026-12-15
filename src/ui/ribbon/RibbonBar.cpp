@@ -9,7 +9,10 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMenu>
+#include <QKeyEvent>
 #include <QMouseEvent>
+#include <QScrollBar>
+#include <QWheelEvent>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QShowEvent>
@@ -41,8 +44,13 @@ QToolButton *makeButton(QAction *action, bool large)
             ? action->text()
             : action->iconText();
     button->setText(caption);
-    if (action->toolTip().isEmpty())
-        button->setToolTip(action->text());
+    // The shortcut belongs in the tooltip: it is how people learn it exists.
+    QString tip = action->toolTip().isEmpty() ? action->text() : action->toolTip();
+    tip.remove(QLatin1Char('&'));
+    if (!action->shortcut().isEmpty())
+        tip += QStringLiteral(" (%1)").arg(action->shortcut().toString(QKeySequence::NativeText));
+    button->setToolTip(tip);
+    button->setAccessibleName(tip);
 
     if (large) {
         button->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
@@ -264,12 +272,50 @@ bool RibbonBar::eventFilter(QObject *watched, QEvent *event)
             return true;
         }
     }
+    // Arrow keys walk the tab strip, as in a real tab bar.
+    if (event->type() == QEvent::KeyPress && qobject_cast<QPushButton *>(watched)) {
+        auto *key = static_cast<QKeyEvent *>(event);
+        const int count = m_pages->count();
+        int target = -1;
+        if (key->key() == Qt::Key_Right)
+            target = (currentIndex() + 1) % count;
+        else if (key->key() == Qt::Key_Left)
+            target = (currentIndex() + count - 1) % count;
+        else if (key->key() == Qt::Key_Home)
+            target = 0;
+        else if (key->key() == Qt::Key_End)
+            target = count - 1;
+        if (target >= 0 && count > 0) {
+            if (m_collapsed)
+                setCollapsed(false);
+            setCurrentIndex(target);
+            if (auto *button = m_tabs->button(target))
+                button->setFocus();
+            return true;
+        }
+    }
+    // A vertical wheel over a ribbon page that overflows sideways scrolls it
+    // sideways; otherwise the overflowing groups are mouse-drag-only.
+    if (event->type() == QEvent::Wheel) {
+        if (auto *viewport = qobject_cast<QWidget *>(watched)) {
+            if (auto *scroll = qobject_cast<QScrollArea *>(viewport->parentWidget())) {
+                QScrollBar *bar = scroll->horizontalScrollBar();
+                auto *wheel = static_cast<QWheelEvent *>(event);
+                if (bar->maximum() > bar->minimum() && wheel->angleDelta().y() != 0) {
+                    bar->setValue(bar->value() - wheel->angleDelta().y());
+                    return true;
+                }
+            }
+        }
+    }
     return QWidget::eventFilter(watched, event);
 }
 
 RibbonPage *RibbonBar::addPage(const QString &title)
 {
     auto *page = new RibbonPage(m_pages);
+    if (auto *scroll = page->findChild<QScrollArea *>())
+        scroll->viewport()->installEventFilter(this);
     const int index = m_pages->addWidget(page);
 
     auto *tab = new QPushButton(title, this);

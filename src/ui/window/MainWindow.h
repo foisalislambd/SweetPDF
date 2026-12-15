@@ -43,6 +43,7 @@ class MainWindow : public QMainWindow
 
 public:
     explicit MainWindow(QWidget *parent = nullptr);
+    ~MainWindow() override;
 
     /// Opens `path` in a new tab, or focuses the tab that already has it.
     /// Prompts for a password when the document is encrypted.
@@ -167,6 +168,13 @@ private:
     void syncSidebarWidth();
 
     void closeTab(int index);
+    /// Asks about unsaved changes before a tab closes. False means keep it.
+    bool confirmCloseTab(int index);
+    bool saveTab(int index);
+    void reopenClosedTab();
+    void showCommandPalette();
+    void showShortcuts();
+    void bookmarkCurrentPage();
     PageView *currentView() const;
     sweet::core::DocumentSession *currentSession() const;
     PageView *viewAt(int tabIndex) const;
@@ -228,6 +236,13 @@ private:
     QList<QAction *> m_documentActions; ///< Enabled only while a document is open.
     QList<QAction *> m_presentKeys;
     bool m_presenting = false;
+    bool m_wasFullScreen = false;
+    int m_zoomModeBeforePresent = -1;
+    /// Paths of recently closed tabs, newest last, for Ctrl+Shift+T.
+    QStringList m_closedPaths;
+    /// Session the panels were last pointed at, so a zoom tick does not
+    /// re-point (and rebuild) every panel.
+    QObject *m_panelSession = nullptr;
 
     LayoutMode m_layoutMode = LayoutMode::Comfortable;
     bool m_layoutModeReady = false;

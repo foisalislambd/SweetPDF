@@ -5,7 +5,10 @@
 
 class QGridLayout;
 class QLabel;
+class QAction;
 class QLineEdit;
+class QPushButton;
+class QTimer;
 class QResizeEvent;
 class QVBoxLayout;
 
@@ -70,6 +73,11 @@ private:
     QWidget *m_recentRows = nullptr;
     QVBoxLayout *m_recentLayout = nullptr;
     QWidget *m_dropZone = nullptr;
+    QWidget *m_brandMark = nullptr;
+    QPushButton *m_openButton = nullptr;
+    QPushButton *m_clearButton = nullptr;
+    QAction *m_filterIcon = nullptr;
+    QTimer *m_filterTimer = nullptr;
     QLabel *m_recentSummary = nullptr;
     QStringList m_recentFiles;
     int m_tileColumns = 4;

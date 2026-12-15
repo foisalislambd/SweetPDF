@@ -7,6 +7,7 @@
 #include <QApplication>
 
 #include <algorithm>
+#include <cmath>
 #include <QClipboard>
 #include <QContextMenuEvent>
 #include <QDesktopServices>
@@ -22,6 +23,7 @@
 #include <QPlainTextEdit>
 #include <QPropertyAnimation>
 #include <QScrollBar>
+#include <QSet>
 #include <QTimer>
 #include <QWheelEvent>
 
@@ -140,6 +142,13 @@ PageView::PageView(core::DocumentSession *session, QWidget *parent)
             current->update();
         m_indicatedPage = pageIndex;
 
+        if (isPagedLayout()) {
+            // The visible screenful is defined by the current page, so a page
+            // turn is a relayout, not a scroll.
+            layoutPages();
+            verticalScrollBar()->setValue(verticalScrollBar()->minimum());
+            return;
+        }
         if (!m_syncingCurrentPage)
             goToPage(pageIndex);
     });
@@ -181,6 +190,17 @@ void PageView::rebuildScene()
     m_lineEnd = QPointF();
     m_selectedAnnotation = 0;
     m_selectedAnnotationPage = -1;
+    m_selectedAnnotationRect = QRectF();
+    m_group.clear();
+    m_selectionAnchor = -1;
+    m_activeMatch = {};
+    // An armed placement or inline edit belongs to the old document; letting
+    // either survive would write into the new one at stale coordinates.
+    m_placement = Placement::None;
+    m_placementImage = QImage();
+    m_placementUri.clear();
+    m_placementText.clear();
+    cancelInlineTextEdit();
     m_matches.clear();
     m_activeMatchPage = -1;
     Q_EMIT selectionChanged(false);
@@ -202,23 +222,46 @@ void PageView::rebuildScene()
     verticalScrollBar()->setValue(verticalScrollBar()->minimum());
 }
 
+bool PageView::isPagedLayout() const
+{
+    return m_session->layout() == core::PageLayout::SinglePage
+        || m_session->layout() == core::PageLayout::TwoPage;
+}
+
 void PageView::layoutPages()
 {
     if (m_items.isEmpty())
         return;
 
-    const bool twoUp = m_session->layout() == core::PageLayout::TwoPage
-        || m_session->layout() == core::PageLayout::TwoPageContinuous;
+    const core::PageLayout layout = m_session->layout();
+    const bool twoUp = layout == core::PageLayout::TwoPage
+        || layout == core::PageLayout::TwoPageContinuous;
+
+    // Paged layouts show one screenful: the current page, or the spread it
+    // belongs to. Everything else is hidden rather than laid out far below,
+    // which is what made Single Page indistinguishable from Continuous.
+    int firstVisible = 0;
+    int lastVisible = int(m_items.size()) - 1;
+    if (layout == core::PageLayout::SinglePage) {
+        firstVisible = lastVisible = qBound(0, m_session->currentPage(), lastVisible);
+    } else if (layout == core::PageLayout::TwoPage) {
+        firstVisible = qBound(0, m_session->currentPage(), lastVisible);
+        firstVisible -= firstVisible % 2;
+        lastVisible = qMin(firstVisible + 1, lastVisible);
+    }
 
     qreal widest = 0.0;
-    for (PageItem *item : m_items)
-        widest = qMax(widest, item->pageRect().width());
+    for (int index = firstVisible; index <= lastVisible; ++index)
+        widest = qMax(widest, m_items.at(index)->pageRect().width());
     const qreal rowWidth = twoUp ? widest * 2 + pageGap : widest;
 
+    for (int index = 0; index < m_items.size(); ++index)
+        m_items.at(index)->setVisible(index >= firstVisible && index <= lastVisible);
+
     qreal y = pageMargin;
-    for (int index = 0; index < m_items.size();) {
+    for (int index = firstVisible; index <= lastVisible;) {
         qreal rowHeight = 0.0;
-        const int inRow = twoUp ? qMin(2, m_items.size() - index) : 1;
+        const int inRow = twoUp ? qMin(2, lastVisible - index + 1) : 1;
 
         qreal x = pageMargin;
         if (inRow == 1)
@@ -308,7 +351,7 @@ void PageView::applyTool()
     }
 }
 
-void PageView::updateFitZoom()
+void PageView::updateFitZoom(bool keepReadingPosition)
 {
     if (m_items.isEmpty())
         return;
@@ -340,26 +383,52 @@ void PageView::updateFitZoom()
 
     // The first fit often happens while every page still fits on screen, so the
     // viewport centre is the middle of the document. Keeping that point would
-    // leave the reader on a later page once the real zoom is applied.
+    // leave the reader on a later page once the real zoom is applied. On a
+    // plain window resize, though, the centre is exactly what to keep: jumping
+    // to the top of the current page on every resize tick loses the place.
     const int keepPage = m_session->currentPage();
+    // Only anchor when the centre is actually on a page. During opening the
+    // viewport is resized several times before the fit settles, and anchoring
+    // a background point walks the document away from the first page.
+    // A large zoom jump is the opening fit settling, not a resize: the centre
+    // then is the middle of the document, and anchoring it would open the
+    // document on a later page. A real resize changes the fit zoom a little
+    // at a time, so only anchor for small changes on an actual page.
+    keepReadingPosition = keepReadingPosition
+        && std::abs(zoom - m_session->zoom()) <= zoom * 0.25
+        && pageAt(viewport()->rect().center()) != nullptr;
+    if (keepReadingPosition) {
+        m_zoomAnchorViewport = viewport()->rect().center();
+        m_zoomAnchorScene = mapToScene(m_zoomAnchorViewport);
+        m_zoomAnchorValid = true;
+    }
     m_fittingZoom = true;
     m_session->setZoom(zoom);
-    applyZoom();
+    if (m_zoomAnchorValid)
+        applyZoom();
     m_fittingZoom = false;
-    goToPage(keepPage);
+    if (!keepReadingPosition)
+        goToPage(keepPage);
 }
 
 void PageView::updateCurrentPageFromViewport()
 {
-    if (m_fittingZoom || m_items.isEmpty())
+    if (m_fittingZoom || m_items.isEmpty() || isPagedLayout())
         return;
 
-    // The page covering most of the viewport is the one being read.
+    // The page covering most of the viewport is the one being read. Items are
+    // laid out top to bottom, so the scan can stop at the first row below the
+    // viewport instead of measuring every page of a long document per tick.
     const QRectF visible = mapToScene(viewport()->rect()).boundingRect();
     int best = m_session->currentPage();
     qreal bestArea = 0.0;
     for (const PageItem *item : m_items) {
-        const QRectF overlap = item->pageRect().translated(item->pos()).intersected(visible);
+        const QRectF rect = item->pageRect().translated(item->pos());
+        if (rect.bottom() < visible.top())
+            continue;
+        if (rect.top() > visible.bottom())
+            break;
+        const QRectF overlap = rect.intersected(visible);
         const qreal area = overlap.width() * overlap.height();
         if (area > bestArea) {
             bestArea = area;
@@ -438,15 +507,44 @@ void PageView::actualSize()
     zoomTo(1.0);
 }
 
+void PageView::zoomToSelection()
+{
+    const QList<QRectF> boxes = selectionBoxes();
+    PageItem *item = itemForPage(m_selectionPage);
+    if (!item || boxes.isEmpty())
+        return;
+
+    QRectF area = boxes.first();
+    for (const QRectF &box : boxes)
+        area = area.united(box);
+    const QRectF inScene = item->mapRectToScene(item->pageToItem().mapRect(area));
+    if (inScene.isEmpty())
+        return;
+
+    const qreal margin = 24.0;
+    const qreal scaleX = qMax(1.0, viewport()->width() - margin * 2) / inScene.width();
+    const qreal scaleY = qMax(1.0, viewport()->height() - margin * 2) / inScene.height();
+    // Centre the selection: anchor its centre to the viewport centre.
+    m_zoomAnchorViewport = viewport()->rect().center();
+    m_zoomAnchorScene = inScene.center();
+    m_zoomAnchorValid = true;
+    zoomTo(qMin(scaleX, scaleY));
+    if (m_zoomAnchorValid)
+        applyZoom();
+}
+
 void PageView::wheelEvent(QWheelEvent *event)
 {
     if (event->modifiers().testFlag(Qt::ControlModifier)) {
+        // Proportional to the delta: a notched wheel sends 120 per click and
+        // gets one full step, a trackpad pinch sends a stream of small deltas
+        // and zooms smoothly instead of lurching a step per event.
         const int steps = event->angleDelta().y();
         if (steps != 0) {
             m_zoomAnchorViewport = event->position().toPoint();
             m_zoomAnchorScene = mapToScene(m_zoomAnchorViewport);
             m_zoomAnchorValid = true;
-            zoomTo(m_session->zoom() * (steps > 0 ? zoomStep : 1.0 / zoomStep));
+            zoomTo(m_session->zoom() * std::pow(zoomStep, steps / 120.0));
         }
         event->accept();
         return;
@@ -460,15 +558,20 @@ void PageView::wheelEvent(QWheelEvent *event)
 void PageView::resizeEvent(QResizeEvent *event)
 {
     QGraphicsView::resizeEvent(event);
-    updateFitZoom();
+    updateFitZoom(true);
 }
 
 // --- Page hit testing ------------------------------------------------------
 
 PageItem *PageView::pageAt(const QPoint &viewportPos, QPointF *pagePoint) const
 {
+    // The scene's spatial index answers this in near-constant time; scanning
+    // every page on every mouse move made long documents feel sticky.
     const QPointF scenePoint = mapToScene(viewportPos);
-    for (PageItem *item : m_items) {
+    for (QGraphicsItem *candidate : m_scene->items(scenePoint)) {
+        auto *item = qgraphicsitem_cast<PageItem *>(candidate);
+        if (!item || !item->isVisible())
+            continue;
         const QPointF itemPoint = item->mapFromScene(scenePoint);
         if (!item->pageRect().contains(itemPoint))
             continue;
@@ -667,18 +770,45 @@ bool PageView::markUpSelection(core::AnnotationType type)
 
 void PageView::showMatches(const QHash<int, QList<core::TextRange>> &matches)
 {
+    // Only pages whose hits changed need a new overlay. Refreshing every page
+    // on every search chunk is quadratic in document length.
+    const auto sameRanges = [](const QList<core::TextRange> &a,
+                               const QList<core::TextRange> &b) {
+        if (a.size() != b.size())
+            return false;
+        for (int index = 0; index < a.size(); ++index) {
+            if (a.at(index).from != b.at(index).from || a.at(index).to != b.at(index).to)
+                return false;
+        }
+        return true;
+    };
+    QSet<int> touched;
+    for (auto it = matches.cbegin(); it != matches.cend(); ++it) {
+        if (!sameRanges(m_matches.value(it.key()), it.value()))
+            touched.insert(it.key());
+    }
+    for (auto it = m_matches.cbegin(); it != m_matches.cend(); ++it) {
+        if (!matches.contains(it.key()))
+            touched.insert(it.key());
+    }
     m_matches = matches;
-    refreshOverlay();
+    for (const int pageIndex : touched)
+        refreshOverlay(pageIndex);
 }
 
 void PageView::clearMatches()
 {
     if (m_matches.isEmpty() && m_activeMatchPage < 0)
         return;
+    const QList<int> touched = m_matches.keys();
+    const int active = m_activeMatchPage;
     m_matches.clear();
     m_activeMatchPage = -1;
     m_activeMatch = {};
-    refreshOverlay();
+    for (const int pageIndex : touched)
+        refreshOverlay(pageIndex);
+    if (active >= 0 && !touched.contains(active))
+        refreshOverlay(active);
 }
 
 void PageView::focusMatch(int pageIndex, const core::TextRange &range)
@@ -710,7 +840,7 @@ void PageView::scrollRectIntoView(int pageIndex, const QRectF &pageRect)
     const QRect visible = viewport()->rect();
 
     // Leave a comfortable margin so a hit near the edge is not glued to it.
-    constexpr int margin = 80;
+    const int margin = qMin(80, visible.height() / 4);
     if (inViewport.top() >= margin && inViewport.bottom() <= visible.height() - margin)
         return;
 
@@ -729,10 +859,13 @@ core::Annotation PageView::annotationAt(int pageIndex, const QPointF &pagePoint)
 {
     const QList<core::Annotation> found = m_session->annotationsOnPage(pageIndex);
     // Later annotations are painted on top, so search backwards.
+    // A fixed 2pt tolerance is unclickable at fit-page zoom on a large sheet;
+    // aim for roughly six screen pixels instead.
+    const qreal tolerance = qBound(1.0, 6.0 / qMax(0.05, m_session->zoom()), 12.0);
     for (auto it = found.crbegin(); it != found.crend(); ++it) {
         if (!it->editable)
             continue;
-        if (it->rect.adjusted(-2, -2, 2, 2).contains(pagePoint))
+        if (it->rect.adjusted(-tolerance, -tolerance, tolerance, tolerance).contains(pagePoint))
             return *it;
     }
     return {};
@@ -827,47 +960,53 @@ void PageView::editSelectedAnnotation()
             continue;
 
         bool accepted = false;
+        const bool isTextBox = annotation.type == core::AnnotationType::FreeText;
         const QString text = QInputDialog::getMultiLineText(
-            this, tr("Edit note"), tr("Note text:"), annotation.contents, &accepted);
+            this, isTextBox ? tr("Edit text") : tr("Edit note"),
+            isTextBox ? tr("Text:") : tr("Note text:"), annotation.contents, &accepted);
         if (accepted)
             m_session->modifyAnnotation(annotation, annotation.color, annotation.opacity, text);
         return;
     }
 }
 
-void PageView::createNoteAt(int pageIndex, const QPointF &pagePoint)
+bool PageView::createNoteAt(int pageIndex, const QPointF &pagePoint)
 {
     bool accepted = false;
     const QString text = QInputDialog::getMultiLineText(this, tr("New note"), tr("Note text:"),
                                                         QString(), &accepted);
     if (!accepted)
-        return;
+        return false;
 
+    const QSizeF page = m_session->document()
+        ? m_session->document()->pageSizePoints(pageIndex)
+        : QSizeF();
     core::AnnotationSpec spec;
     spec.type = core::AnnotationType::Note;
     spec.pageIndex = pageIndex;
-    spec.rect = QRectF(pagePoint, QSizeF(20, 20));
+    spec.rect = QRectF(qBound(0.0, pagePoint.x(), qMax(0.0, page.width() - 20.0)),
+                       qBound(0.0, pagePoint.y(), qMax(0.0, page.height() - 20.0)), 20, 20);
     spec.color = m_session->markupColor();
     spec.contents = text;
     spec.author = m_session->author();
-    m_session->addAnnotation(spec);
+    return m_session->addAnnotation(spec);
 }
 
-void PageView::createTextBoxAt(int pageIndex, const QPointF &pagePoint)
+bool PageView::createTextBoxAt(int pageIndex, const QPointF &pagePoint)
 {
     bool accepted = false;
     const QString text = QInputDialog::getMultiLineText(this, tr("Add text"), tr("Text:"),
                                                         QString(), &accepted);
     if (!accepted || text.isEmpty())
-        return;
+        return false;
 
-    // Sized from the text so a short label does not get a huge box.
-    const int longestLine = std::max_element(
-                                text.split(QLatin1Char('\n')).cbegin(),
-                                text.split(QLatin1Char('\n')).cend(),
-                                [](const QString &a, const QString &b) {
-                                    return a.size() < b.size();
-                                })
+    // Sized from the text so a short label does not get a huge box. The split
+    // result must outlive the iterators taken from it.
+    const QStringList lines = text.split(QLatin1Char('\n'));
+    const int longestLine = std::max_element(lines.cbegin(), lines.cend(),
+                                             [](const QString &a, const QString &b) {
+                                                 return a.size() < b.size();
+                                             })
                                 ->size();
     const qreal fontSize = m_session->markupFontSize();
     const qreal width = qBound(80.0, longestLine * fontSize * 0.55, 460.0);
@@ -881,18 +1020,17 @@ void PageView::createTextBoxAt(int pageIndex, const QPointF &pagePoint)
     spec.contents = text;
     spec.author = m_session->author();
     spec.fontSize = fontSize;
-    m_session->addAnnotation(spec);
+    return m_session->addAnnotation(spec);
 }
 
-void PageView::createStampAt(int pageIndex, const QPointF &pagePoint)
+bool PageView::createStampAt(int pageIndex, const QPointF &pagePoint)
 {
     const QImage custom = m_session->customStamp();
     if (!custom.isNull()) {
         const qreal width = 160.0;
         const qreal height = custom.height() * width / qMax(1, custom.width());
         const QRectF rect(pagePoint.x() - width / 2.0, pagePoint.y() - height / 2.0, width, height);
-        m_session->addImage(pageIndex, custom, rect, tr("Add stamp"));
-        return;
+        return m_session->addImage(pageIndex, custom, rect, tr("Add stamp"));
     }
 
     constexpr qreal width = 140.0;
@@ -904,7 +1042,7 @@ void PageView::createStampAt(int pageIndex, const QPointF &pagePoint)
     spec.iconName = m_session->stampIconName();
     spec.color = m_session->markupColor();
     spec.author = m_session->author();
-    m_session->addAnnotation(spec);
+    return m_session->addAnnotation(spec);
 }
 
 void PageView::commitPendingAnnotation()
@@ -928,7 +1066,9 @@ void PageView::commitPendingAnnotation()
                                                                 QString(), &accepted);
             if (accepted && !text.isEmpty()) {
                 const qreal fontSize = m_session->markupFontSize();
-                const int longest = std::max(8, int(text.split(QLatin1Char('\n')).first().size()));
+                int longest = 8;
+                for (const QString &line : text.split(QLatin1Char('\n')))
+                    longest = qMax(longest, int(line.size()));
                 const qreal width = qBound(80.0, longest * fontSize * 0.55, 280.0);
                 const qreal height = qMax(fontSize + 10.0,
                                           text.count(QLatin1Char('\n')) * (fontSize + 4.0) + fontSize + 8.0);
@@ -1050,14 +1190,21 @@ bool PageView::followLinkAt(int pageIndex, const QPointF &pagePoint)
         // and only after the reader agrees: a PDF should not be able to open
         // anything it likes behind your back.
         const QUrl url(link.uri);
-        if (!url.isValid() || url.scheme().isEmpty())
-            return false;
+        // Only web and mail schemes leave the document. A crafted PDF must not
+        // be able to launch local files or protocol handlers.
+        const QString scheme = url.scheme().toLower();
+        if (!url.isValid()
+            || (scheme != QLatin1String("http") && scheme != QLatin1String("https")
+                && scheme != QLatin1String("mailto"))) {
+            Q_EMIT statusMessage(tr("This link type is not opened: %1").arg(link.uri));
+            return true;
+        }
 
         const auto choice = QMessageBox::question(
             this, tr("Open link"),
             tr("This link leads outside the document:\n\n%1\n\nOpen it in your browser?")
                 .arg(link.uri),
-            QMessageBox::Cancel | QMessageBox::Open, QMessageBox::Open);
+            QMessageBox::Cancel | QMessageBox::Open, QMessageBox::Cancel);
         if (choice == QMessageBox::Open)
             QDesktopServices::openUrl(url);
         return true;
@@ -1111,18 +1258,22 @@ void PageView::startInlineTextEdit()
     m_inlineEdit->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     m_inlineEdit->setFrameShape(QFrame::NoFrame);
     m_inlineEdit->setAttribute(Qt::WA_StyledBackground, true);
-    m_inlineEdit->setStyleSheet(QStringLiteral(
-        "QPlainTextEdit#InlineTextEdit {"
-        "  background: #FFFBE6; color: #141825; border: 2px solid #2F86FF;"
-        "  border-radius: 4px; padding: 2px 4px;"
-        "}"));
+    // Theme colours, so the editor matches in dark mode too.
+    const Palette &colors = themePalette();
+    m_inlineEdit->setStyleSheet(
+        QStringLiteral("QPlainTextEdit#InlineTextEdit { background: %1; color: %2; "
+                       "border: 2px solid %3; border-radius: 4px; padding: 2px 4px; }")
+            .arg(colors.surface.name(), colors.text.name(), colors.accent.name()));
 
     QFont font = m_inlineEdit->font();
     font.setPointSizeF(qBound(9.0, box.height() * 0.55, 22.0));
     m_inlineEdit->setFont(font);
 
     const int height = qMax(box.height() + 6, int(font.pointSizeF() * 2.2) + 10);
-    m_inlineEdit->setGeometry(box.x(), box.y(), qMax(box.width(), 120), height);
+    const int width = qMin(qMax(box.width(), 120), qMax(120, viewport()->width() - 8));
+    const int x = qBound(4, box.x(), qMax(4, viewport()->width() - width - 4));
+    const int y = qBound(4, box.y(), qMax(4, viewport()->height() - height - 4));
+    m_inlineEdit->setGeometry(x, y, width, height);
     m_inlineEdit->show();
     m_inlineEdit->setFocus(Qt::MouseFocusReason);
 
@@ -1251,7 +1402,16 @@ void PageView::commitPlacement()
         if (target.width() < 4 || target.height() < 4) {
             // A click rather than a drag: place at the picture's own size, taking
             // its pixels as 96 dpi, which is what screen captures and scans use.
-            const QSizeF natural(image.width() * 72.0 / 96.0, image.height() * 72.0 / 96.0);
+            QSizeF natural(image.width() * 72.0 / 96.0, image.height() * 72.0 / 96.0);
+            // A full-resolution photo must not land larger than the page.
+            if (m_session->document()) {
+                const QSizeF page = m_session->document()->pageSizePoints(pageIndex);
+                const qreal fit = qMin(1.0, qMin((page.width() - 24.0)
+                                                     / qMax(1.0, natural.width()),
+                                                 (page.height() - 24.0)
+                                                     / qMax(1.0, natural.height())));
+                natural *= qMax(0.01, fit);
+            }
             target = QRectF(box.topLeft(), natural);
         } else {
             target = core::content::fitToAspect(QSizeF(image.size()), target);
@@ -1424,18 +1584,18 @@ void PageView::mousePressEvent(QMouseEvent *event)
                 event->accept();
                 return;
             case core::Tool::Note:
-                createNoteAt(pageIndex, pagePoint);
-                m_session->setTool(core::Tool::Select);
+                if (createNoteAt(pageIndex, pagePoint))
+                    m_session->setTool(core::Tool::Select);
                 event->accept();
                 return;
             case core::Tool::Stamp:
-                createStampAt(pageIndex, pagePoint);
-                m_session->setTool(core::Tool::Select);
+                if (createStampAt(pageIndex, pagePoint))
+                    m_session->setTool(core::Tool::Select);
                 event->accept();
                 return;
             case core::Tool::AddText:
-                createTextBoxAt(pageIndex, pagePoint);
-                m_session->setTool(core::Tool::Select);
+                if (createTextBoxAt(pageIndex, pagePoint))
+                    m_session->setTool(core::Tool::Select);
                 event->accept();
                 return;
             default:
@@ -1472,14 +1632,31 @@ void PageView::mouseMoveEvent(QMouseEvent *event)
     }
 
     if (m_drawing && (event->buttons() & Qt::LeftButton)) {
-        QPointF pagePoint;
-        PageItem *item = pageAt(event->position().toPoint(), &pagePoint);
-        if (item && item->pageIndex() == m_drawPage) {
+        // Clamp to the page the drag started on, so dragging past an edge
+        // extends the shape to the edge instead of freezing it.
+        PageItem *item = itemForPage(m_drawPage);
+        if (item) {
+            QPointF pagePoint = item->toPagePoint(
+                item->mapFromScene(mapToScene(event->position().toPoint())));
+            const QSizeF page = m_session->document()
+                ? m_session->document()->pageSizePoints(m_drawPage)
+                : QSizeF();
+            if (!page.isEmpty()) {
+                pagePoint.setX(qBound(0.0, pagePoint.x(), page.width()));
+                pagePoint.setY(qBound(0.0, pagePoint.y(), page.height()));
+            }
             if (m_placement != Placement::None)
                 m_pendingShape = QRectF(m_shapeOrigin, pagePoint).normalized();
-            else if (m_session->tool() == core::Tool::Draw)
-                m_currentStroke.append(pagePoint);
-            else if (isLineTool(m_session->tool()))
+            else if (m_session->tool() == core::Tool::Draw) {
+                // Drop points closer than about a screen pixel: raw move events
+                // bloat the ink annotation without changing its shape.
+                const qreal minStep = 1.0 / qMax(0.05, m_session->zoom());
+                if (m_currentStroke.isEmpty()
+                    || QPointF::dotProduct(pagePoint - m_currentStroke.last(),
+                                           pagePoint - m_currentStroke.last())
+                           >= minStep * minStep)
+                    m_currentStroke.append(pagePoint);
+            } else if (isLineTool(m_session->tool()))
                 m_lineEnd = pagePoint;
             else
                 m_pendingShape = QRectF(m_shapeOrigin, pagePoint).normalized();
@@ -1690,12 +1867,29 @@ void PageView::keyPressEvent(QKeyEvent *event)
             return;
         }
         clearSelection();
-        clearMatches();
+        if (m_selectedAnnotation != 0 || !m_group.isEmpty()) {
+            const int previous = m_selectedAnnotationPage;
+            m_selectedAnnotation = 0;
+            m_selectedAnnotationPage = -1;
+            m_selectedAnnotationRect = QRectF();
+            m_group.clear();
+            m_session->setSelectedAnnotation(-1, 0);
+            refreshOverlay(previous);
+        }
         event->accept();
         return;
     }
     if ((event->key() == Qt::Key_Delete || event->key() == Qt::Key_Backspace)
         && deleteSelectedAnnotation()) {
+        event->accept();
+        return;
+    }
+
+    if (event->key() == Qt::Key_Space && !isPagedLayout()) {
+        // Reading scroll: a screenful at a time, Shift goes back.
+        const int direction = event->modifiers().testFlag(Qt::ShiftModifier) ? -1 : 1;
+        animateScrollTo(verticalScrollBar()->value()
+                        + direction * qMax(1, viewport()->height() - 40));
         event->accept();
         return;
     }

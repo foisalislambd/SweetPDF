@@ -99,6 +99,8 @@ public Q_SLOTS:
     void zoomIn();
     void zoomOut();
     void zoomTo(qreal zoom);
+    /// Zooms so the current text selection fills the viewport. No-op without one.
+    void zoomToSelection();
     void fitPage();
     void fitWidth();
     void actualSize();
@@ -133,9 +135,12 @@ protected:
 private:
     void rebuildScene();
     void layoutPages();
+    /// Single-page and two-page layouts show one screenful and turn pages;
+    /// the continuous variants scroll through everything.
+    bool isPagedLayout() const;
     void applyZoom();
     void applyTool();
-    void updateFitZoom();
+    void updateFitZoom(bool keepReadingPosition = false);
     void updateCurrentPageFromViewport();
     void animateScrollTo(int value);
     PageItem *itemForPage(int pageIndex) const;
@@ -161,9 +166,11 @@ private:
     /// Follows a link under `pagePoint`, if there is one. Returns true when a link
     /// was there, whether or not the reader chose to follow it.
     bool followLinkAt(int pageIndex, const QPointF &pagePoint);
-    void createNoteAt(int pageIndex, const QPointF &pagePoint);
-    void createTextBoxAt(int pageIndex, const QPointF &pagePoint);
-    void createStampAt(int pageIndex, const QPointF &pagePoint);
+    /// Each returns false when the user cancelled, so the caller can keep the
+    /// tool armed instead of silently dropping back to Select.
+    bool createNoteAt(int pageIndex, const QPointF &pagePoint);
+    bool createTextBoxAt(int pageIndex, const QPointF &pagePoint);
+    bool createStampAt(int pageIndex, const QPointF &pagePoint);
 
     void startInlineTextEdit();
     void commitInlineTextEdit();
