@@ -119,10 +119,10 @@ ExportImagesDialog::ExportImagesDialog(int pageCount, int currentPage,
     layout->addWidget(buttons);
 
     connect(buttons, &QDialogButtonBox::accepted, this, [this] {
-        QSettings settings;
-        settings.setValue(QStringLiteral("exportImages/folder"), directory());
-        settings.setValue(QStringLiteral("exportImages/format"), format());
-        settings.setValue(QStringLiteral("exportImages/dpi"), dpi());
+        QSettings saved;
+        saved.setValue(QStringLiteral("exportImages/folder"), directory());
+        saved.setValue(QStringLiteral("exportImages/format"), format());
+        saved.setValue(QStringLiteral("exportImages/dpi"), dpi());
         accept();
     });
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
