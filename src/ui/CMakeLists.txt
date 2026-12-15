@@ -25,6 +25,9 @@ qt_add_library(sweetpdf_ui STATIC
     dialogs/OcrDialog.h           dialogs/OcrDialog.cpp
     dialogs/SignatureDialog.h     dialogs/SignatureDialog.cpp
     dialogs/PreferencesDialog.h   dialogs/PreferencesDialog.cpp
+    dialogs/FontsDialog.h         dialogs/FontsDialog.cpp
+    dialogs/JavaScriptDialog.h    dialogs/JavaScriptDialog.cpp
+    dialogs/CropBoxDialog.h       dialogs/CropBoxDialog.cpp
 
     # panels/ - docked navigators and inspectors.
     panels/Sidebar.h         panels/Sidebar.cpp

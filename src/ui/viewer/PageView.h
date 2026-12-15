@@ -87,13 +87,8 @@ public:
     // without a drag drops a picture at its natural size and cancels a link,
     // which has no natural size.
 
-    /// Vertex-by-vertex shape tools. These live in the view rather than in
-    /// core::Tool (which has no polygon/polyline entry yet); the session tool
-    /// is parked on Shape meanwhile so the tool-options panel shows the
-    /// colour, fill and border width the new annotation will use.
-    enum class VertexTool { None, Polygon, PolyLine };
-    void setVertexTool(VertexTool tool);
-    VertexTool vertexTool() const noexcept { return m_vertexTool; }
+    // Polygon and polyline are ordinary session tools (core::Tool::Polygon /
+    // PolyLine); the view only keeps the vertices placed so far, below.
 
     /// Arms a one-shot marquee zoom: the next drag zooms to that rectangle.
     void beginZoomArea();
@@ -246,7 +241,6 @@ private:
     QString m_placementText;
     QString m_placementUri;
 
-    VertexTool m_vertexTool = VertexTool::None;
     int m_vertexPage = -1;
     QList<QPointF> m_vertexPoints; ///< Committed vertices, page points.
     QPointF m_vertexHover;         ///< Pointer position, for the preview edge.

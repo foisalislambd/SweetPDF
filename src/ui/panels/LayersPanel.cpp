@@ -7,7 +7,10 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QHBoxLayout>
+#include <QInputDialog>
 #include <QLabel>
+#include <QLineEdit>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QScrollArea>
@@ -66,8 +69,12 @@ LayersPanel::LayersPanel(QWidget *parent)
             if (!m_session || !m_session->isLoaded())
                 return;
             m_writing = true;
-            for (const core::OptionalLayer &layer : m_session->document()->layers())
-                m_session->setLayerEnabled(layer.index, enabled);
+            for (const core::OptionalLayer &layer : m_session->document()->layers()) {
+                // Locked layers refuse toggling in the core; skipping them
+                // here avoids a futile structural edit attempt per layer.
+                if (!layer.locked && layer.enabled != enabled)
+                    m_session->setLayerEnabled(layer.index, enabled);
+            }
             m_writing = false;
             rebuild();
         });
@@ -75,6 +82,12 @@ LayersPanel::LayersPanel(QWidget *parent)
     };
     bulkButton(tr("Show all"), true);
     bulkButton(tr("Hide all"), false);
+    auto *add = new QPushButton(tr("Add layer…"), page);
+    add->setIcon(icon(QStringLiteral("plus")));
+    add->setAccessibleName(tr("Add layer"));
+    add->setToolTip(tr("Add an optional-content layer. This can be undone."));
+    connect(add, &QPushButton::clicked, this, &LayersPanel::addLayer);
+    bulk->addWidget(add);
     pageLayout->addLayout(bulk);
 
     auto *scroll = new QScrollArea(page);
@@ -115,12 +128,17 @@ LayersPanel::LayersPanel(QWidget *parent)
     emptyLayout->addWidget(heading);
 
     auto *hint = new QLabel(tr("Optional content groups in the PDF are listed here. "
-                               "Hiding one redraws the pages."),
+                               "Hiding one redraws the pages. Add a layer to start one."),
                             empty);
     hint->setObjectName(QStringLiteral("SectionLabel"));
     hint->setAlignment(Qt::AlignCenter);
     hint->setWordWrap(true);
     emptyLayout->addWidget(hint);
+    auto *addFirst = new QPushButton(tr("Add layer…"), empty);
+    addFirst->setIcon(icon(QStringLiteral("plus")));
+    addFirst->setAccessibleName(tr("Add layer"));
+    connect(addFirst, &QPushButton::clicked, this, &LayersPanel::addLayer);
+    emptyLayout->addWidget(addFirst, 0, Qt::AlignHCenter);
     emptyLayout->addStretch(2);
     m_stack->addWidget(empty);
 
@@ -165,8 +183,18 @@ void LayersPanel::rebuild()
         m_configs->setCurrentIndex(m_configRow);
 
     for (const core::OptionalLayer &layer : layers) {
-        auto *box = new QCheckBox(layer.name, m_list);
+        auto *row = new QWidget(m_list);
+        auto *rowLayout = new QHBoxLayout(row);
+        rowLayout->setContentsMargins(0, 0, 0, 0);
+        rowLayout->setSpacing(4);
+
+        auto *box = new QCheckBox(layer.name, row);
         box->setChecked(layer.enabled);
+        // A locked layer is the author saying "do not toggle this"; the core
+        // refuses, and the disabled box says so before the click, not after.
+        box->setEnabled(!layer.locked);
+        if (layer.locked)
+            box->setToolTip(tr("Locked: unlock it to show or hide this layer."));
         const int index = layer.index;
         connect(box, &QCheckBox::toggled, this, [this, index](bool enabled) {
             if (!m_session || m_writing)
@@ -175,14 +203,77 @@ void LayersPanel::rebuild()
             m_session->setLayerEnabled(index, enabled);
             m_writing = false;
         });
-        m_listLayout->insertWidget(m_listLayout->count() - 1, box);
+        rowLayout->addWidget(box, 1);
+
+        auto *lock = new QPushButton(row);
+        lock->setFlat(true);
+        lock->setIcon(icon(layer.locked ? QStringLiteral("lock")
+                                        : QStringLiteral("lock-open")));
+        lock->setAccessibleName(layer.locked ? tr("Unlock layer %1").arg(layer.name)
+                                             : tr("Lock layer %1").arg(layer.name));
+        lock->setToolTip(layer.locked
+                             ? tr("Unlock “%1” so it can be shown or hidden.")
+                                   .arg(layer.name)
+                             : tr("Lock “%1” so it cannot be shown or hidden.")
+                                   .arg(layer.name));
+        const bool locked = layer.locked;
+        connect(lock, &QPushButton::clicked, this, [this, index, locked] {
+            if (!m_session || m_writing)
+                return;
+            m_writing = true;
+            const bool changed = m_session->setLayerLocked(index, !locked);
+            m_writing = false;
+            if (!changed)
+                QMessageBox::warning(this, tr("Layer lock"),
+                                     tr("That layer could not be locked or unlocked."));
+            rebuild();
+        });
+        rowLayout->addWidget(lock);
+        m_listLayout->insertWidget(m_listLayout->count() - 1, row);
     }
 
     int visible = 0;
-    for (const core::OptionalLayer &layer : layers)
+    int lockedCount = 0;
+    for (const core::OptionalLayer &layer : layers) {
         visible += layer.enabled ? 1 : 0;
-    m_summary->setText(tr("%n layer(s), %1 visible", nullptr, layers.size()).arg(visible));
+        lockedCount += layer.locked ? 1 : 0;
+    }
+    QString summary = tr("%n layer(s), %1 visible", nullptr, layers.size()).arg(visible);
+    if (lockedCount > 0)
+        summary += tr(" · %n locked", nullptr, lockedCount);
+    m_summary->setText(summary);
     m_stack->setCurrentIndex(layers.isEmpty() ? 1 : 0);
+}
+
+void LayersPanel::addLayer()
+{
+    if (!m_session || !m_session->isLoaded()) {
+        QMessageBox::warning(this, tr("Add layer"), tr("Open a PDF first."));
+        return;
+    }
+    bool accepted = false;
+    const QString typed = QInputDialog::getText(this, tr("Add layer"), tr("Layer name:"),
+                                                QLineEdit::Normal, QString(), &accepted);
+    if (!accepted)
+        return;
+    const QString name = typed.trimmed();
+    if (name.isEmpty()) {
+        QMessageBox::warning(this, tr("Add layer"), tr("Give the layer a name first."));
+        return;
+    }
+    // Layer names need not be unique in a PDF, so a repeated name is allowed;
+    // the session's structural edit re-opens the document, which is what makes
+    // the new layer appear in the list at all.
+    QString error;
+    m_writing = true;
+    const bool added = m_session->addLayer(name, &error);
+    m_writing = false;
+    if (!added) {
+        QMessageBox::warning(this, tr("Add layer"),
+                             error.isEmpty() ? tr("That layer could not be added.") : error);
+        return;
+    }
+    rebuild();
 }
 
 } // namespace sweet::ui

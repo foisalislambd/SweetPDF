@@ -5,10 +5,12 @@
 #include "ui/theme/Theme.h"
 
 #include <QHBoxLayout>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QLocale>
+#include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QStackedLayout>
@@ -53,7 +55,28 @@ AttachmentsPanel::AttachmentsPanel(QWidget *parent)
     m_files = new QListWidget(page);
     m_files->setFrameShape(QFrame::NoFrame);
     m_files->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_files->setContextMenuPolicy(Qt::CustomContextMenu);
+    m_files->setAccessibleName(tr("Embedded files"));
     pageLayout->addWidget(m_files, 1);
+    connect(m_files, &QListWidget::customContextMenuRequested, this, [this](const QPoint &at) {
+        QListWidgetItem *item = m_files->itemAt(at);
+        if (!item)
+            return;
+        m_files->setCurrentItem(item);
+        const bool documentLevel = item->data(documentLevelRole).toBool();
+        QMenu menu(this);
+        QAction *rename = menu.addAction(icon(QStringLiteral("edit-text")), tr("Rename…"), this,
+                                         &AttachmentsPanel::renameSelected);
+        rename->setEnabled(documentLevel);
+        menu.addAction(icon(QStringLiteral("download")), tr("Save…"), this, [this, item] {
+            Q_EMIT saveRequested(m_files->row(item));
+        });
+        menu.addSeparator();
+        QAction *remove = menu.addAction(icon(QStringLiteral("trash")), tr("Remove"), this,
+                                         &AttachmentsPanel::removeSelected);
+        remove->setEnabled(documentLevel);
+        menu.exec(m_files->viewport()->mapToGlobal(at));
+    });
 
     auto *buttons = new QHBoxLayout;
     buttons->setContentsMargins(8, 4, 8, 8);
@@ -72,43 +95,30 @@ AttachmentsPanel::AttachmentsPanel(QWidget *parent)
         }
         Q_EMIT saveRequested(row);
     });
+    auto *rename = new QPushButton(tr("Rename…"), page);
+    m_rename = rename;
+    rename->setEnabled(false);
+    rename->setIcon(icon(QStringLiteral("edit-text")));
+    rename->setAccessibleName(tr("Rename selected attachment"));
+    rename->setToolTip(tr("Rename the selected embedded file. This can be undone."));
+    connect(rename, &QPushButton::clicked, this, &AttachmentsPanel::renameSelected);
     auto *remove = new QPushButton(tr("Remove"), page);
     m_remove = remove;
     remove->setEnabled(false);
     remove->setIcon(icon(QStringLiteral("trash")));
     remove->setAccessibleName(tr("Remove selected attachment"));
     remove->setToolTip(tr("Remove the selected embedded file. This can be undone."));
-    connect(remove, &QPushButton::clicked, this, [this] {
-        QListWidgetItem *item = m_files->currentItem();
-        if (!item || !m_session) {
-            Q_EMIT statusMessage(tr("Select an embedded file first."));
-            return;
-        }
-        if (!item->data(documentLevelRole).toBool()) {
-            Q_EMIT statusMessage(
-                tr("That file is attached to a page annotation, so it is removed with the "
-                   "annotation, not here."));
-            return;
-        }
-        const QString name = item->data(nameRole).toString();
-        const auto answer = QMessageBox::question(
-            this, tr("Remove attachment"),
-            tr("Remove “%1” from this PDF? You can undo this.").arg(name),
-            QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
-        if (answer != QMessageBox::Yes)
-            return;
-        if (m_session->removeEmbeddedFile(name))
-            Q_EMIT statusMessage(tr("Removed “%1”.").arg(name));
-        else
-            Q_EMIT statusMessage(tr("Could not remove “%1”.").arg(name));
-    });
+    connect(remove, &QPushButton::clicked, this, &AttachmentsPanel::removeSelected);
     buttons->addWidget(add);
     buttons->addWidget(save);
+    buttons->addWidget(rename);
     buttons->addWidget(remove);
     connect(m_files, &QListWidget::currentRowChanged, this, [this](int row) {
         m_save->setEnabled(row >= 0);
         QListWidgetItem *item = row >= 0 ? m_files->item(row) : nullptr;
-        m_remove->setEnabled(item && item->data(documentLevelRole).toBool());
+        const bool documentLevel = item && item->data(documentLevelRole).toBool();
+        m_rename->setEnabled(documentLevel);
+        m_remove->setEnabled(documentLevel);
     });
     connect(m_files, &QListWidget::itemDoubleClicked, this,
             [this](QListWidgetItem *item) { Q_EMIT saveRequested(m_files->row(item)); });
@@ -205,6 +215,76 @@ void AttachmentsPanel::rebuild()
         m_files->setCurrentRow(previousRow);
     m_filter->setVisible(files.size() > 6);
     m_stack->setCurrentIndex(files.isEmpty() ? 1 : 0);
+}
+
+void AttachmentsPanel::renameSelected()
+{
+    QListWidgetItem *item = m_files->currentItem();
+    if (!item || !m_session || !m_session->isLoaded()) {
+        Q_EMIT statusMessage(tr("Select an embedded file first."));
+        return;
+    }
+    if (!item->data(documentLevelRole).toBool()) {
+        Q_EMIT statusMessage(tr("That file is attached to a page annotation, so it cannot be "
+                                "renamed here."));
+        return;
+    }
+    const QString oldName = item->data(nameRole).toString();
+    bool accepted = false;
+    const QString typed = QInputDialog::getText(this, tr("Rename attachment"),
+                                                tr("New name for “%1”:").arg(oldName),
+                                                QLineEdit::Normal, oldName, &accepted);
+    if (!accepted)
+        return;
+    const QString newName = typed.trimmed();
+    if (newName.isEmpty()) {
+        QMessageBox::warning(this, tr("Rename attachment"),
+                             tr("Give the attachment a name first."));
+        return;
+    }
+    if (newName == oldName)
+        return;
+    // The name tree keys files by name, so a clash is refused up front with a
+    // clear message instead of a bare failure from the rename itself. The
+    // comparison is exact, matching how the core looks names up.
+    for (const core::EmbeddedFile &file : m_session->document()->embeddedFiles()) {
+        if (file.nameTreeIndex >= 0 && file.name == newName) {
+            QMessageBox::warning(
+                this, tr("Rename attachment"),
+                tr("An attachment called “%1” already exists. Choose another name.")
+                    .arg(newName));
+            return;
+        }
+    }
+    if (m_session->renameEmbeddedFile(oldName, newName))
+        Q_EMIT statusMessage(tr("Renamed “%1” to “%2”.").arg(oldName, newName));
+    else
+        Q_EMIT statusMessage(tr("Could not rename “%1”.").arg(oldName));
+}
+
+void AttachmentsPanel::removeSelected()
+{
+    QListWidgetItem *item = m_files->currentItem();
+    if (!item || !m_session) {
+        Q_EMIT statusMessage(tr("Select an embedded file first."));
+        return;
+    }
+    if (!item->data(documentLevelRole).toBool()) {
+        Q_EMIT statusMessage(tr("That file is attached to a page annotation, so it is removed "
+                                "with the annotation, not here."));
+        return;
+    }
+    const QString name = item->data(nameRole).toString();
+    const auto answer = QMessageBox::question(
+        this, tr("Remove attachment"),
+        tr("Remove “%1” from this PDF? You can undo this.").arg(name),
+        QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+    if (answer != QMessageBox::Yes)
+        return;
+    if (m_session->removeEmbeddedFile(name))
+        Q_EMIT statusMessage(tr("Removed “%1”.").arg(name));
+    else
+        Q_EMIT statusMessage(tr("Could not remove “%1”.").arg(name));
 }
 
 } // namespace sweet::ui

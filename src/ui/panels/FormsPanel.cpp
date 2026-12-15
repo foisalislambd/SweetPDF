@@ -4,6 +4,7 @@
 #include "ui/theme/Theme.h"
 
 #include <QCheckBox>
+#include <QHBoxLayout>
 #include <QEvent>
 #include <QMessageBox>
 #include <QComboBox>
@@ -12,6 +13,7 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QSpinBox>
 #include <QStackedLayout>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -60,6 +62,94 @@ FormsPanel::FormsPanel(QWidget *parent)
     m_fieldsLayout->addStretch(1);
     scroll->setWidget(m_fields);
     pageLayout->addWidget(scroll, 1);
+
+    // Authoring properties for the selected field. The widgets live outside
+    // the rebuilt rows so toggling one does not delete the control being
+    // clicked when the list refreshes underneath it.
+    auto *properties = new QWidget(page);
+    auto *propertyLayout = new QVBoxLayout(properties);
+    propertyLayout->setContentsMargins(12, 4, 12, 4);
+    propertyLayout->setSpacing(4);
+    m_propertyHeading = new QLabel(tr("Field properties"), properties);
+    m_propertyHeading->setObjectName(QStringLiteral("SectionLabel"));
+    m_propertyHeading->setWordWrap(true);
+    propertyLayout->addWidget(m_propertyHeading);
+
+    auto *maxLengthRow = new QHBoxLayout;
+    auto *maxLengthLabel = new QLabel(tr("Max length:"), properties);
+    m_maxLength = new QSpinBox(properties);
+    m_maxLength->setRange(0, 100000);
+    // 0 is the core's "no limit", so it reads as words, not as a limit of 0.
+    m_maxLength->setSpecialValueText(tr("No limit"));
+    m_maxLength->setAccessibleName(tr("Maximum length of selected field"));
+    m_maxLength->setToolTip(tr("Longest text the selected field accepts. "
+                               "“No limit” removes the limit. This can be undone."));
+    maxLengthLabel->setBuddy(m_maxLength);
+    maxLengthRow->addWidget(maxLengthLabel);
+    maxLengthRow->addWidget(m_maxLength, 1);
+    propertyLayout->addLayout(maxLengthRow);
+    connect(m_maxLength, &QSpinBox::valueChanged, this, [this](int value) {
+        if (!m_session || m_populatingProperties || m_selectedObject == 0)
+            return;
+        // No rebuild: the limit does not change how the row renders, and
+        // rebuilding would delete the spin box mid-step. Consecutive steps
+        // merge into one undo step in the session command.
+        m_writing = true;
+        m_session->setFormMaxLength(m_selectedPage, m_selectedObject, value);
+        m_writing = false;
+    });
+
+    const auto propertyBox = [properties, propertyLayout](const QString &label,
+                                                                const QString &accessible) {
+        auto *box = new QCheckBox(label, properties);
+        box->setAccessibleName(accessible);
+        propertyLayout->addWidget(box);
+        return box;
+    };
+    m_required = propertyBox(tr("Required"), tr("Selected field is required"));
+    m_required->setToolTip(tr("The field must be filled in. This can be undone."));
+    connect(m_required, &QCheckBox::toggled, this, [this](bool checked) {
+        if (!m_session || m_populatingProperties || m_selectedObject == 0)
+            return;
+        m_writing = true;
+        m_session->setFormRequired(m_selectedPage, m_selectedObject, checked);
+        m_writing = false;
+        scheduleRebuild(); // The caption's "*" and the summary follow.
+    });
+    m_readOnly = propertyBox(tr("Read-only"), tr("Selected field is read-only"));
+    m_readOnly->setToolTip(tr("The field cannot be filled in. This can be undone."));
+    connect(m_readOnly, &QCheckBox::toggled, this, [this](bool checked) {
+        if (!m_session || m_populatingProperties || m_selectedObject == 0)
+            return;
+        m_writing = true;
+        m_session->setFormReadOnly(m_selectedPage, m_selectedObject, checked);
+        m_writing = false;
+        scheduleRebuild(); // The row's editor enables or disables to match.
+    });
+    m_editableCombo = propertyBox(tr("Editable combo box"),
+                                  tr("Selected combo box accepts typed text"));
+    m_editableCombo->setToolTip(
+        tr("The combo box also accepts typed text. This can be undone."));
+    connect(m_editableCombo, &QCheckBox::toggled, this, [this](bool checked) {
+        if (!m_session || m_populatingProperties || m_selectedObject == 0)
+            return;
+        m_writing = true;
+        m_session->setFormEditableCombo(m_selectedPage, m_selectedObject, checked);
+        m_writing = false;
+        scheduleRebuild(); // The row combo becomes editable (or stops being).
+    });
+    m_multiSelect = propertyBox(tr("Multi-select list"),
+                                tr("Selected list box accepts several choices"));
+    m_multiSelect->setToolTip(tr("The list box accepts several choices. This can be undone."));
+    connect(m_multiSelect, &QCheckBox::toggled, this, [this](bool checked) {
+        if (!m_session || m_populatingProperties || m_selectedObject == 0)
+            return;
+        m_writing = true;
+        m_session->setFormMultiSelect(m_selectedPage, m_selectedObject, checked);
+        m_writing = false;
+        scheduleRebuild();
+    });
+    pageLayout->addWidget(properties);
 
     auto *reset = new QPushButton(tr("Reset form"), page);
     reset->setIcon(icon(QStringLiteral("undo")));
@@ -166,6 +256,7 @@ void FormsPanel::rebuild()
     int lastPage = -1;
     int filled = 0;
     int requiredEmpty = 0;
+    QList<core::FormField> shown;
     for (const core::FormField &field : fields) {
         if (field.type == core::FieldType::PushButton || field.type == core::FieldType::Unknown)
             continue;
@@ -178,6 +269,7 @@ void FormsPanel::rebuild()
         }
 
         addRow(field);
+        shown.append(field);
         ++m_fieldCount;
         const bool hasValue = !field.value.trimmed().isEmpty()
             && field.value != QStringLiteral("Off");
@@ -190,6 +282,21 @@ void FormsPanel::rebuild()
         summary += tr(" · %n required still empty", nullptr, requiredEmpty);
     m_summary->setText(summary);
     m_stack->setCurrentIndex(m_fieldCount == 0 ? 1 : 0);
+
+    // Keep the property editors on a real field: the focused one if it is
+    // still there, otherwise the first, so the section is never dead space.
+    bool selectionShown = false;
+    for (const core::FormField &field : shown)
+        selectionShown = selectionShown || field.objectNumber == m_selectedObject;
+    if (!selectionShown && !shown.isEmpty()) {
+        m_selectedPage = shown.first().pageIndex;
+        m_selectedObject = shown.first().objectNumber;
+    }
+    if (shown.isEmpty()) {
+        m_selectedPage = -1;
+        m_selectedObject = 0;
+    }
+    refreshProperties(shown);
 }
 
 bool FormsPanel::eventFilter(QObject *watched, QEvent *event)
@@ -197,8 +304,10 @@ bool FormsPanel::eventFilter(QObject *watched, QEvent *event)
     if (event->type() == QEvent::FocusIn && watched->isWidgetType()) {
         const int page = watched->property("sweetFieldPage").toInt();
         const int object = watched->property("sweetFieldObject").toInt();
-        if (object != 0)
+        if (object != 0) {
+            selectField(page, object);
             Q_EMIT fieldActivated(page, object);
+        }
     }
     if (event->type() == QEvent::FocusOut && watched->property("sweetMultilineField").toBool()) {
         if (auto *edit = qobject_cast<QPlainTextEdit *>(watched)) {
@@ -234,6 +343,7 @@ void FormsPanel::addRow(const core::FormField &field)
         m_writing = false;
     };
     const auto announce = [this, pageIndex, objectNumber] {
+        selectField(pageIndex, objectNumber);
         Q_EMIT fieldActivated(pageIndex, objectNumber);
     };
 
@@ -268,7 +378,7 @@ void FormsPanel::addRow(const core::FormField &field)
             commit(checked ? onState : QStringLiteral("Off"));
         });
         connect(box, &QCheckBox::clicked, row, announce);
-        box->setAccessibleName(captionFor(field));
+        wireEditor(box);
         layout->addWidget(box);
         break;
     }
@@ -278,8 +388,10 @@ void FormsPanel::addRow(const core::FormField &field)
         combo->addItems(field.options);
         if (!field.value.isEmpty() && combo->findText(field.value) < 0)
             combo->addItem(field.value);
+        // An editable combo accepts typed text as well as its options; a
+        // combo with no options at all can only be typed into.
         combo->setEditable(field.type == core::FieldType::ComboBox && !field.readOnly
-                           && field.options.isEmpty());
+                           && (field.editableCombo || field.options.isEmpty()));
         combo->setCurrentText(field.value);
         combo->setEnabled(!field.readOnly);
         connect(combo, &QComboBox::currentTextChanged, row, commit);
@@ -348,6 +460,68 @@ void FormsPanel::addRow(const core::FormField &field)
     layout->addWidget(link);
 
     m_fieldsLayout->insertWidget(m_fieldsLayout->count() - 1, row);
+}
+
+void FormsPanel::selectField(int pageIndex, int objectNumber)
+{
+    if (m_selectedPage == pageIndex && m_selectedObject == objectNumber)
+        return;
+    m_selectedPage = pageIndex;
+    m_selectedObject = objectNumber;
+    if (m_session && m_session->isLoaded() && m_session->document()->isPdf())
+        refreshProperties(core::forms::all(*m_session->document()));
+}
+
+void FormsPanel::refreshProperties(const QList<core::FormField> &fields)
+{
+    const core::FormField *selected = nullptr;
+    for (const core::FormField &field : fields) {
+        if (field.objectNumber == m_selectedObject && field.pageIndex == m_selectedPage)
+            selected = &field;
+    }
+    if (!selected) { // Object numbers are unique; page is a tie-breaker only.
+        for (const core::FormField &field : fields) {
+            if (field.objectNumber == m_selectedObject)
+                selected = &field;
+        }
+    }
+
+    m_populatingProperties = true;
+    if (!selected) {
+        m_propertyHeading->setText(tr("Field properties"));
+        m_maxLength->setValue(0);
+        m_required->setChecked(false);
+        m_readOnly->setChecked(false);
+        m_editableCombo->setChecked(false);
+        m_multiSelect->setChecked(false);
+        m_maxLength->setEnabled(false);
+        m_required->setEnabled(false);
+        m_readOnly->setEnabled(false);
+        m_editableCombo->setEnabled(false);
+        m_multiSelect->setEnabled(false);
+        m_populatingProperties = false;
+        return;
+    }
+
+    m_propertyHeading->setText(tr("Field properties: %1").arg(captionFor(*selected)));
+    // Only the properties the field's kind supports are enabled: a length
+    // limit means nothing on a checkbox, and the choice flags belong to
+    // their own kinds. Signature fields are left alone entirely - their
+    // state is the signature's, not an authoring toggle.
+    const bool authorable = selected->type != core::FieldType::Signature
+        && selected->type != core::FieldType::PushButton
+        && selected->type != core::FieldType::Unknown;
+    m_maxLength->setValue(selected->maxLength);
+    m_maxLength->setEnabled(selected->type == core::FieldType::Text);
+    m_required->setChecked(selected->required);
+    m_required->setEnabled(authorable);
+    m_readOnly->setChecked(selected->readOnly);
+    m_readOnly->setEnabled(authorable);
+    m_editableCombo->setChecked(selected->editableCombo);
+    m_editableCombo->setEnabled(selected->type == core::FieldType::ComboBox);
+    m_multiSelect->setChecked(selected->multiSelect);
+    m_multiSelect->setEnabled(selected->type == core::FieldType::ListBox);
+    m_populatingProperties = false;
 }
 
 } // namespace sweet::ui

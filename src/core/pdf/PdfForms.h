@@ -97,6 +97,10 @@ bool setValues(PdfDocument &document, int pageIndex, int objectNumber,
 bool setMaxLength(PdfDocument &document, int pageIndex, int objectNumber, int maxLength);
 bool setRequired(PdfDocument &document, int pageIndex, int objectNumber, bool required);
 bool setReadOnly(PdfDocument &document, int pageIndex, int objectNumber, bool readOnly);
+/// Choice-field flags. Refused for other kinds: the same Ff bits mean
+/// something else on text and button fields.
+bool setEditableCombo(PdfDocument &document, int pageIndex, int objectNumber, bool editable);
+bool setMultiSelect(PdfDocument &document, int pageIndex, int objectNumber, bool multiSelect);
 
 /// The name of the "on" state of a checkbox or radio button, which is what
 /// `setValue` needs to tick it. Usually "Yes", but authors can pick anything.

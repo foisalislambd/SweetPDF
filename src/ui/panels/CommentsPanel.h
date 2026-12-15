@@ -42,6 +42,9 @@ private:
     void rebuild();
     void deleteSelected();
     void editSelected();
+    void toggleResolvedSelected();
+    /// Keeps the Resolve/Reopen button labelled for the current selection.
+    void refreshResolveButton();
 
     sweet::core::DocumentSession *m_session = nullptr;
     QListWidget *m_list = nullptr;
@@ -51,6 +54,7 @@ private:
     QWidget *m_emptyState = nullptr;
     QTimer *m_rebuildTimer = nullptr;
     QPushButton *m_exportSummary = nullptr;
+    QPushButton *m_resolve = nullptr;
     QPushButton *m_removeAll = nullptr;
 };
 

@@ -265,6 +265,39 @@ bool DocumentSession::writeAnnotationState(int pageIndex, int objectNumber,
     return changed;
 }
 
+bool DocumentSession::setAnnotationFlags(int pageIndex, int objectNumber, bool print, bool hidden)
+{
+    if (!m_document || !m_document->isPdf() || objectNumber == 0)
+        return false;
+    // The current values are read back rather than trusted from the caller:
+    // undo must restore what is actually in the document, and a toggle that
+    // changes nothing must not land on the undo stack.
+    for (const Annotation &annotation : annotationsOnPage(pageIndex)) {
+        if (annotation.objectNumber != objectNumber)
+            continue;
+        if (!annotation.editable || (annotation.print == print && annotation.hidden == hidden))
+            return false;
+        m_undoStack->push(new AnnotationFlagsCommand(this, pageIndex, objectNumber,
+                                                     annotation.print, annotation.hidden, print,
+                                                     hidden, tr("Change annotation flags")));
+        return true;
+    }
+    return false;
+}
+
+bool DocumentSession::writeAnnotationFlags(int pageIndex, int objectNumber, bool print,
+                                           bool hidden)
+{
+    if (!m_document)
+        return false;
+    const bool changed = annotations::setFlags(*m_document, pageIndex, objectNumber, print, hidden);
+    if (changed) {
+        invalidatePage(pageIndex);
+        Q_EMIT annotationsChanged(pageIndex);
+    }
+    return changed;
+}
+
 QList<Annotation> DocumentSession::annotationsOnPage(int pageIndex) const
 {
     if (!m_document || !m_document->isPdf())
@@ -600,6 +633,163 @@ bool DocumentSession::writeFormValue(int pageIndex, int objectNumber, const QStr
         return false;
 
     const bool written = forms::setValue(*m_document, pageIndex, objectNumber, value);
+    if (written) {
+        invalidatePage(pageIndex);
+        Q_EMIT formsChanged(pageIndex);
+    }
+    return written;
+}
+
+namespace {
+
+/// The field a property edit targets, read back from the document so undo
+/// restores exactly what was there. False when there is no such widget.
+bool findFormField(const PdfDocument &document, int pageIndex, int objectNumber,
+                   FormField *found)
+{
+    for (const FormField &field : forms::onPage(document, pageIndex)) {
+        if (field.objectNumber == objectNumber) {
+            *found = field;
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+bool DocumentSession::setFormMaxLength(int pageIndex, int objectNumber, int maxLength)
+{
+    if (!m_document || !m_document->isPdf() || objectNumber == 0 || maxLength < 0)
+        return false;
+    FormField field;
+    // MaxLen is a text-field entry; writing it on a choice or button field
+    // would store a property no reader honours.
+    if (!findFormField(*m_document, pageIndex, objectNumber, &field)
+        || field.type != FieldType::Text || field.maxLength == maxLength)
+        return false;
+    m_undoStack->push(new SetFormPropertyCommand(
+        this, pageIndex, objectNumber, FormProperty::MaxLength, field.maxLength, maxLength,
+        tr("Change field length limit"), m_mergeGeneration));
+    return true;
+}
+
+bool DocumentSession::setFormRequired(int pageIndex, int objectNumber, bool required)
+{
+    if (!m_document || !m_document->isPdf() || objectNumber == 0)
+        return false;
+    FormField field;
+    if (!findFormField(*m_document, pageIndex, objectNumber, &field)
+        || field.required == required)
+        return false;
+    m_undoStack->push(new SetFormPropertyCommand(
+        this, pageIndex, objectNumber, FormProperty::Required, field.required ? 1 : 0,
+        required ? 1 : 0, required ? tr("Require form field") : tr("Make form field optional"),
+        m_mergeGeneration));
+    return true;
+}
+
+bool DocumentSession::setFormReadOnly(int pageIndex, int objectNumber, bool readOnly)
+{
+    if (!m_document || !m_document->isPdf() || objectNumber == 0)
+        return false;
+    FormField field;
+    if (!findFormField(*m_document, pageIndex, objectNumber, &field)
+        || field.readOnly == readOnly)
+        return false;
+    m_undoStack->push(new SetFormPropertyCommand(
+        this, pageIndex, objectNumber, FormProperty::ReadOnly, field.readOnly ? 1 : 0,
+        readOnly ? 1 : 0, readOnly ? tr("Make form field read-only")
+                                    : tr("Make form field editable"),
+        m_mergeGeneration));
+    return true;
+}
+
+bool DocumentSession::setFormEditableCombo(int pageIndex, int objectNumber, bool editable)
+{
+    if (!m_document || !m_document->isPdf() || objectNumber == 0)
+        return false;
+    FormField field;
+    if (!findFormField(*m_document, pageIndex, objectNumber, &field)
+        || field.type != FieldType::ComboBox || field.editableCombo == editable)
+        return false;
+    m_undoStack->push(new SetFormPropertyCommand(
+        this, pageIndex, objectNumber, FormProperty::EditableCombo,
+        field.editableCombo ? 1 : 0, editable ? 1 : 0,
+        editable ? tr("Allow typed combo values") : tr("Restrict combo to its options"),
+        m_mergeGeneration));
+    return true;
+}
+
+bool DocumentSession::setFormMultiSelect(int pageIndex, int objectNumber, bool multiSelect)
+{
+    if (!m_document || !m_document->isPdf() || objectNumber == 0)
+        return false;
+    FormField field;
+    if (!findFormField(*m_document, pageIndex, objectNumber, &field)
+        || field.type != FieldType::ListBox || field.multiSelect == multiSelect)
+        return false;
+    m_undoStack->push(new SetFormPropertyCommand(
+        this, pageIndex, objectNumber, FormProperty::MultiSelect,
+        field.multiSelect ? 1 : 0, multiSelect ? 1 : 0,
+        multiSelect ? tr("Allow several list choices") : tr("Allow one list choice"),
+        m_mergeGeneration));
+    return true;
+}
+
+bool DocumentSession::writeFormMaxLength(int pageIndex, int objectNumber, int maxLength)
+{
+    if (!m_document)
+        return false;
+    const bool written = forms::setMaxLength(*m_document, pageIndex, objectNumber, maxLength);
+    if (written) {
+        invalidatePage(pageIndex);
+        Q_EMIT formsChanged(pageIndex);
+    }
+    return written;
+}
+
+bool DocumentSession::writeFormRequired(int pageIndex, int objectNumber, bool required)
+{
+    if (!m_document)
+        return false;
+    const bool written = forms::setRequired(*m_document, pageIndex, objectNumber, required);
+    if (written) {
+        invalidatePage(pageIndex);
+        Q_EMIT formsChanged(pageIndex);
+    }
+    return written;
+}
+
+bool DocumentSession::writeFormReadOnly(int pageIndex, int objectNumber, bool readOnly)
+{
+    if (!m_document)
+        return false;
+    const bool written = forms::setReadOnly(*m_document, pageIndex, objectNumber, readOnly);
+    if (written) {
+        invalidatePage(pageIndex);
+        Q_EMIT formsChanged(pageIndex);
+    }
+    return written;
+}
+
+bool DocumentSession::writeFormEditableCombo(int pageIndex, int objectNumber, bool editable)
+{
+    if (!m_document)
+        return false;
+    const bool written = forms::setEditableCombo(*m_document, pageIndex, objectNumber, editable);
+    if (written) {
+        invalidatePage(pageIndex);
+        Q_EMIT formsChanged(pageIndex);
+    }
+    return written;
+}
+
+bool DocumentSession::writeFormMultiSelect(int pageIndex, int objectNumber, bool multiSelect)
+{
+    if (!m_document)
+        return false;
+    const bool written = forms::setMultiSelect(*m_document, pageIndex, objectNumber, multiSelect);
     if (written) {
         invalidatePage(pageIndex);
         Q_EMIT formsChanged(pageIndex);
@@ -977,6 +1167,30 @@ bool DocumentSession::setLayerLocked(int index, bool locked)
                 throw MuError(tr("That layer could not be locked or unlocked."));
         },
         nullptr);
+}
+
+bool DocumentSession::addLayer(const QString &name, QString *errorMessage)
+{
+    if (!m_document || !m_document->isPdf()) {
+        if (errorMessage)
+            *errorMessage = tr("This file format can be viewed but not edited.");
+        return false;
+    }
+    if (name.trimmed().isEmpty()) {
+        if (errorMessage)
+            *errorMessage = tr("Give the layer a name first.");
+        return false;
+    }
+    // Structural, not a plain command: MuPDF caches the layer list, so the
+    // new group only shows up in layers() once the document is re-opened,
+    // which applyStructuralEdit already does for its snapshot undo.
+    return applyStructuralEdit(
+        tr("Add layer"),
+        [=](PdfDocument &document) {
+            if (document.addLayer(name.trimmed()) < 0)
+                throw MuError(tr("That layer could not be added."));
+        },
+        errorMessage);
 }
 
 int DocumentSession::removeAllAnnotations(bool includeLinks)

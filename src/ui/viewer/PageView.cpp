@@ -62,6 +62,12 @@ bool isLineTool(core::Tool tool)
     return tool == core::Tool::Line || tool == core::Tool::Arrow || tool == core::Tool::Callout;
 }
 
+/// The tools placed one vertex per click instead of by dragging.
+bool isVertexTool(core::Tool tool)
+{
+    return tool == core::Tool::Polygon || tool == core::Tool::PolyLine;
+}
+
 } // namespace
 
 PageView::PageView(core::DocumentSession *session, QWidget *parent)
@@ -106,7 +112,28 @@ PageView::PageView(core::DocumentSession *session, QWidget *parent)
     connect(m_session, &core::DocumentSession::zoomChanged, this, &PageView::applyZoom);
     connect(m_session, &core::DocumentSession::zoomModeChanged, this,
             [this] { updateFitZoom(); });
-    connect(m_session, &core::DocumentSession::toolChanged, this, &PageView::applyTool);
+    connect(m_session, &core::DocumentSession::toolChanged, this,
+            [this](core::Tool tool) {
+                // Half-placed vertices belong to the tool that collected
+                // them; finishing them under another tool would create the
+                // wrong annotation kind. Only a tool change drops them:
+                // applyTool() also runs after a pan or placement, where the
+                // shape in progress should survive.
+                cancelVertexShape();
+                applyTool();
+                // Vertex tools need their finish/cancel keys spelled out once,
+                // when armed; applyTool() also runs for unrelated reasons
+                // (pan release, placement cancel), so the hint lives here.
+                if (tool == core::Tool::Polygon) {
+                    setFocus();
+                    Q_EMIT statusMessage(tr("Click each corner; Enter, double-click or the "
+                                            "first corner finishes, Esc cancels."));
+                } else if (tool == core::Tool::PolyLine) {
+                    setFocus();
+                    Q_EMIT statusMessage(
+                        tr("Click each point; Enter or double-click finishes, Esc cancels."));
+                }
+            });
     connect(m_session, &core::DocumentSession::annotationsChanged, this, [this](int pageIndex) {
         // The annotation the overlay was framing may be gone, and its box may
         // have moved, so re-read it from the document.
@@ -313,17 +340,6 @@ void PageView::applyTool()
         refreshOverlay(page);
     }
     m_selectingText = false;
-    // A session-tool change leaves any vertex shape or armed marquee behind.
-    // (Arming a vertex tool parks the session on Shape first, then sets the
-    // vertex mode, so this does not fight that order.)
-    if (m_vertexTool != VertexTool::None || !m_vertexPoints.isEmpty()) {
-        const int page = m_vertexPage;
-        m_vertexTool = VertexTool::None;
-        m_vertexPoints.clear();
-        m_vertexPage = -1;
-        m_hasVertexHover = false;
-        refreshOverlay(page);
-    }
     m_zoomAreaArmed = false;
 
     // The rubber band is never used: dragging on a page selects text, and the
@@ -346,6 +362,8 @@ void PageView::applyTool()
     case core::Tool::Draw:
     case core::Tool::Shape:
     case core::Tool::Ellipse:
+    case core::Tool::Polygon:
+    case core::Tool::PolyLine:
     case core::Tool::Line:
     case core::Tool::Arrow:
     case core::Tool::Callout:
@@ -652,7 +670,7 @@ void PageView::refreshOverlay(int pageIndex)
         overlay.pendingPolygon = QPolygonF(m_vertexPoints);
         if (m_hasVertexHover)
             overlay.pendingPolygon.append(m_vertexHover);
-        overlay.pendingPolygonClosed = m_vertexTool == VertexTool::Polygon;
+        overlay.pendingPolygonClosed = m_session->tool() == core::Tool::Polygon;
         overlay.toolWidth = m_session->markupBorderWidth();
         overlay.toolFill = m_session->markupFill();
     }
@@ -1080,21 +1098,6 @@ bool PageView::createStampAt(int pageIndex, const QPointF &pagePoint)
     return m_session->addAnnotation(spec);
 }
 
-void PageView::setVertexTool(VertexTool tool)
-{
-    cancelVertexShape();
-    m_vertexTool = tool;
-    if (tool != VertexTool::None) {
-        viewport()->setCursor(Qt::CrossCursor);
-        setFocus();
-        Q_EMIT statusMessage(tool == VertexTool::Polygon
-                                 ? tr("Click each corner; Enter, double-click or the first "
-                                      "corner finishes, Esc cancels.")
-                                 : tr("Click each point; Enter or double-click finishes, "
-                                      "Esc cancels."));
-    }
-}
-
 void PageView::cancelVertexShape()
 {
     const int page = m_vertexPage;
@@ -1107,7 +1110,7 @@ void PageView::cancelVertexShape()
 
 void PageView::finishVertexShape()
 {
-    const VertexTool tool = m_vertexTool;
+    const core::Tool tool = m_session->tool();
     const int page = m_vertexPage;
     QList<QPointF> points = m_vertexPoints;
     // A double-click lands as two presses at (nearly) the same spot; the
@@ -1119,32 +1122,32 @@ void PageView::finishVertexShape()
         points.removeLast();
     cancelVertexShape();
 
-    const int needed = tool == VertexTool::Polygon ? 3 : 2;
-    if (tool == VertexTool::None || page < 0 || points.size() < needed) {
-        if (tool != VertexTool::None)
+    const int needed = tool == core::Tool::Polygon ? 3 : 2;
+    if (!isVertexTool(tool) || page < 0 || points.size() < needed) {
+        if (isVertexTool(tool))
             Q_EMIT statusMessage(tr("Not enough points; nothing was added."));
         return;
     }
 
     core::AnnotationSpec spec;
-    spec.type = tool == VertexTool::Polygon ? core::AnnotationType::Polygon
+    spec.type = tool == core::Tool::Polygon ? core::AnnotationType::Polygon
                                             : core::AnnotationType::PolyLine;
     spec.pageIndex = page;
     spec.points = points;
     spec.color = m_session->markupColor();
-    spec.interiorColor = tool == VertexTool::Polygon ? m_session->markupFill() : QColor();
+    // Only a closed polygon has an inside to fill.
+    spec.interiorColor = tool == core::Tool::Polygon ? m_session->markupFill() : QColor();
     spec.opacity = m_session->markupOpacity();
     spec.borderWidth = m_session->markupBorderWidth();
     spec.author = m_session->author();
     if (!m_session->addAnnotation(spec))
         Q_EMIT statusMessage(tr("The shape could not be added."));
-    // The tool stays armed for the next shape, like Rectangle does.
+    // The session tool stays armed for the next shape, like Rectangle does.
 }
 
 void PageView::beginZoomArea()
 {
     cancelVertexShape();
-    m_vertexTool = VertexTool::None;
     m_zoomAreaArmed = true;
     viewport()->setCursor(Qt::CrossCursor);
     setFocus();
@@ -1452,6 +1455,9 @@ void PageView::beginImagePlacement(const QImage &image, const QString &commandTe
     if (image.isNull())
         return;
 
+    // An armed placement takes the next drag; a half-placed vertex shape
+    // would otherwise swallow the clicks meant for it.
+    cancelVertexShape();
     m_placement = Placement::Image;
     m_placementImage = image;
     m_placementText = commandText;
@@ -1466,6 +1472,7 @@ void PageView::beginLinkPlacement(const QString &uri)
     if (uri.isEmpty())
         return;
 
+    cancelVertexShape();
     m_placement = Placement::Link;
     m_placementUri = uri;
     viewport()->setCursor(Qt::CrossCursor);
@@ -1574,7 +1581,7 @@ void PageView::mousePressEvent(QMouseEvent *event)
             }
 
             // Vertex tools collect one corner per click.
-            if (m_vertexTool != VertexTool::None) {
+            if (isVertexTool(tool)) {
                 if (m_vertexPage >= 0 && pageIndex != m_vertexPage) {
                     Q_EMIT statusMessage(tr("Finish this shape before starting on "
                                             "another page."));
@@ -1582,7 +1589,7 @@ void PageView::mousePressEvent(QMouseEvent *event)
                     return;
                 }
                 const qreal closeEnough = 8.0 / qMax(0.05, m_session->zoom());
-                if (m_vertexTool == VertexTool::Polygon && m_vertexPoints.size() >= 3
+                if (tool == core::Tool::Polygon && m_vertexPoints.size() >= 3
                     && QPointF::dotProduct(pagePoint - m_vertexPoints.first(),
                                            pagePoint - m_vertexPoints.first())
                         <= closeEnough * closeEnough) {
@@ -1754,7 +1761,7 @@ void PageView::mousePressEvent(QMouseEvent *event)
 
 void PageView::mouseMoveEvent(QMouseEvent *event)
 {
-    if (m_vertexTool != VertexTool::None && !m_vertexPoints.isEmpty()
+    if (isVertexTool(m_session->tool()) && !m_vertexPoints.isEmpty()
         && !(event->buttons() & Qt::LeftButton)) {
         if (PageItem *item = itemForPage(m_vertexPage)) {
             m_vertexHover = item->toPagePoint(
@@ -1827,7 +1834,7 @@ void PageView::mouseDoubleClickEvent(QMouseEvent *event)
     QPointF pagePoint;
     PageItem *item = pageAt(event->position().toPoint(), &pagePoint);
     if (item && event->button() == Qt::LeftButton) {
-        if (m_vertexTool != VertexTool::None && !m_vertexPoints.isEmpty()) {
+        if (isVertexTool(m_session->tool()) && !m_vertexPoints.isEmpty()) {
             finishVertexShape();
             event->accept();
             return;
@@ -2034,7 +2041,7 @@ void PageView::keyPressEvent(QKeyEvent *event)
         return;
     }
     if ((event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter)
-        && m_vertexTool != VertexTool::None && !m_vertexPoints.isEmpty()) {
+        && isVertexTool(m_session->tool()) && !m_vertexPoints.isEmpty()) {
         finishVertexShape();
         event->accept();
         return;

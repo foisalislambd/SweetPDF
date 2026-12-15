@@ -31,6 +31,8 @@ Q_SIGNALS:
 
 private:
     void rebuild();
+    void renameSelected();
+    void removeSelected();
 
     sweet::core::DocumentSession *m_session = nullptr;
     QStackedLayout *m_stack = nullptr;
@@ -38,6 +40,7 @@ private:
     QLabel *m_summary = nullptr;
     QLineEdit *m_filter = nullptr;
     QPushButton *m_save = nullptr;
+    QPushButton *m_rename = nullptr;
     QPushButton *m_remove = nullptr;
     QLabel *m_glyph = nullptr;
 };

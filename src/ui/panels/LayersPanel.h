@@ -25,6 +25,7 @@ public:
 
 private:
     void rebuild();
+    void addLayer();
 
     sweet::core::DocumentSession *m_session = nullptr;
     QComboBox *m_configs = nullptr;

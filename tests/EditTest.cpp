@@ -867,6 +867,21 @@ int main(int argc, char *argv[])
             check(forms::setValue(*document, combo.pageIndex, combo.objectNumber,
                                   QStringLiteral("Red")),
                   "closed combo accepts an option");
+            check(forms::setEditableCombo(*document, combo.pageIndex, combo.objectNumber,
+                                          true),
+                  "combo can be made editable after creation");
+            check(fieldNamed(QStringLiteral("w2colour")).editableCombo,
+                  "editable flag reads back");
+            check(forms::setValue(*document, combo.pageIndex, combo.objectNumber,
+                                  QStringLiteral("Blue")),
+                  "now-editable combo accepts typed text");
+            check(forms::setEditableCombo(*document, combo.pageIndex, combo.objectNumber,
+                                          false),
+                  "combo can be closed again");
+            check(!fieldNamed(QStringLiteral("w2colour")).editableCombo,
+                  "closed flag reads back");
+            check(!forms::setMultiSelect(*document, combo.pageIndex, combo.objectNumber, true),
+                  "multi-select is refused on a combo box");
 
             check(forms::createField(*document, 0, forms::NewFieldKind::EditableCombo,
                                      QStringLiteral("w2city"), QRectF(72, 560, 180, 20),
@@ -893,6 +908,16 @@ int main(int argc, char *argv[])
             check(!forms::setValues(*document, tags.pageIndex, tags.objectNumber,
                                     { QStringLiteral("A"), QStringLiteral("Nope") }),
                   "multi-select refuses a value outside its options");
+            check(forms::setMultiSelect(*document, tags.pageIndex, tags.objectNumber, false),
+                  "list box can be made single-select");
+            check(!fieldNamed(QStringLiteral("w2tags")).multiSelect,
+                  "single-select flag reads back");
+            check(forms::setMultiSelect(*document, tags.pageIndex, tags.objectNumber, true),
+                  "list box can be made multi-select again");
+            check(fieldNamed(QStringLiteral("w2tags")).multiSelect,
+                  "multi-select flag reads back again");
+            check(!forms::setEditableCombo(*document, tags.pageIndex, tags.objectNumber, true),
+                  "editable-combo is refused on a list box");
 
             // Attachment rename, including the duplicate guard.
             check(document->addEmbeddedFile(QStringLiteral("w2-a.txt"), QByteArray("data"),
@@ -946,6 +971,27 @@ int main(int argc, char *argv[])
             check(parentResolved, "resolved state reads back");
             check(!annotations::setState(*document, 0, parent, QStringLiteral("Bogus")),
                   "an unknown review state is refused");
+
+            // Print/hidden flags round-trip through /F.
+            check(annotations::setFlags(*document, 0, parent, false, true),
+                  "annotation flags can be set");
+            bool flagsReadBack = false;
+            for (const Annotation &annotation : annotations::onPage(*document, 0)) {
+                if (annotation.objectNumber == parent)
+                    flagsReadBack = !annotation.print && annotation.hidden;
+            }
+            check(flagsReadBack, "print/hidden flags read back");
+            auto flagsReopened = PdfDocument::openFromBytes(document->toBytes(), QString());
+            bool flagsSurviveSave = false;
+            for (const Annotation &annotation : annotations::onPage(*flagsReopened, 0)) {
+                if (annotation.objectNumber == parent)
+                    flagsSurviveSave = !annotation.print && annotation.hidden;
+            }
+            check(flagsSurviveSave, "print/hidden flags survive a save and reopen");
+            check(annotations::setFlags(*document, 0, parent, true, false),
+                  "annotation flags can be restored");
+            check(!annotations::setFlags(*document, 0, 999999, true, false),
+                  "setting flags on a missing annotation is refused");
 
             // Fonts, JavaScript, outline text, crop box, search, counts.
             const QList<FontInfo> fonts = document->fonts();
@@ -1048,6 +1094,25 @@ int main(int argc, char *argv[])
                     stillResolved = annotation.resolved;
             }
             check(!stillResolved, "undo reopens the comment");
+
+            const auto polygonFlags = [&session, polygonNumber] {
+                for (const Annotation &annotation : session.annotationsOnPage(0)) {
+                    if (annotation.objectNumber == polygonNumber)
+                        return annotation.print && !annotation.hidden;
+                }
+                return false;
+            };
+            check(polygonFlags(), "polygon starts printable and shown");
+            check(session.setAnnotationFlags(0, polygonNumber, false, true),
+                  "session can set annotation flags");
+            check(!polygonFlags(), "flags change through the session");
+            check(!session.setAnnotationFlags(0, polygonNumber, false, true),
+                  "setting the same flags again is not an edit");
+            session.undoStack()->undo();
+            check(polygonFlags(), "undo restores the annotation flags");
+            session.undoStack()->redo();
+            check(!polygonFlags(), "redo reapplies the annotation flags");
+            session.undoStack()->undo();
 
             check(session.addEmbeddedFile(QStringLiteral("w2-session.txt"),
                                           QByteArray("hi"), QStringLiteral("text/plain")),

@@ -15,18 +15,23 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
-#include <QShortcut>
+#include <QHash>
 #include <QListWidget>
 #include <QMenu>
+#include <QSet>
+#include <QShortcut>
 #include <QStackedLayout>
 #include <QTimer>
 #include <QVBoxLayout>
+
+#include <functional>
 
 namespace sweet::ui {
 namespace {
 
 constexpr int pageRole = Qt::UserRole + 1;
 constexpr int objectRole = Qt::UserRole + 2;
+constexpr int resolvedRole = Qt::UserRole + 3;
 
 /// A one-line preview: the note text if there is any, otherwise what kind of
 /// markup it is, so a bare highlight still reads as something.
@@ -159,6 +164,15 @@ CommentsPanel::CommentsPanel(QWidget *parent)
     });
     actions->addWidget(m_exportSummary);
 
+    m_resolve = new QPushButton(tr("Resolve"), listPage);
+    m_resolve->setIcon(icon(QStringLiteral("check")));
+    m_resolve->setEnabled(false);
+    m_resolve->setAccessibleName(tr("Resolve or reopen selected comment"));
+    m_resolve->setToolTip(tr("Mark the selected comment resolved, or reopen it. "
+                             "This can be undone."));
+    connect(m_resolve, &QPushButton::clicked, this, &CommentsPanel::toggleResolvedSelected);
+    actions->addWidget(m_resolve);
+
     m_removeAll = new QPushButton(tr("Remove all"), listPage);
     m_removeAll->setIcon(icon(QStringLiteral("remove-all")));
     m_removeAll->setAccessibleName(tr("Remove all comments"));
@@ -230,6 +244,8 @@ CommentsPanel::CommentsPanel(QWidget *parent)
     connect(m_list, &QListWidget::itemClicked, this, [this](QListWidgetItem *item) {
         Q_EMIT annotationActivated(item->data(pageRole).toInt(), item->data(objectRole).toInt());
     });
+    connect(m_list, &QListWidget::currentItemChanged, this,
+            [this](QListWidgetItem *, QListWidgetItem *) { refreshResolveButton(); });
     connect(m_list, &QListWidget::customContextMenuRequested, this, [this](const QPoint &at) {
         QListWidgetItem *item = m_list->itemAt(at);
         if (!item)
@@ -237,12 +253,48 @@ CommentsPanel::CommentsPanel(QWidget *parent)
         m_list->setCurrentItem(item);
 
         QMenu menu(this);
+        const bool resolved = item->data(resolvedRole).toBool();
+        menu.addAction(icon(resolved ? QStringLiteral("comment") : QStringLiteral("check")),
+                       resolved ? tr("Reopen") : tr("Resolve"), this,
+                       &CommentsPanel::toggleResolvedSelected);
         QAction *edit = menu.addAction(icon(QStringLiteral("comment")), tr("Edit note…"), this,
                                        &CommentsPanel::editSelected);
         edit->setShortcut(QKeySequence(Qt::Key_F2));
         QAction *remove = menu.addAction(icon(QStringLiteral("trash")), tr("Delete"), this,
                                          &CommentsPanel::deleteSelected);
         remove->setShortcut(QKeySequence::Delete);
+
+        // Print/hidden are read back from the document, not cached in the
+        // list item, so the ticks cannot disagree with the file.
+        if (m_session) {
+            const int pageIndex = item->data(pageRole).toInt();
+            const int objectNumber = item->data(objectRole).toInt();
+            for (const core::Annotation &annotation : m_session->annotationsOnPage(pageIndex)) {
+                if (annotation.objectNumber != objectNumber || !annotation.editable)
+                    continue;
+                menu.addSeparator();
+                QAction *print = menu.addAction(icon(QStringLiteral("print")), tr("Print"));
+                print->setCheckable(true);
+                print->setChecked(annotation.print);
+                print->setToolTip(tr("Print this annotation with the page"));
+                connect(print, &QAction::toggled, this,
+                        [this, pageIndex, objectNumber, hidden = annotation.hidden](bool checked) {
+                            m_session->setAnnotationFlags(pageIndex, objectNumber, checked,
+                                                          hidden);
+                        });
+                QAction *hidden = menu.addAction(icon(QStringLiteral("eye-off")), tr("Hidden"));
+                hidden->setCheckable(true);
+                hidden->setChecked(annotation.hidden);
+                hidden->setToolTip(tr("Hide this annotation on screen and in print"));
+                connect(hidden, &QAction::toggled, this,
+                        [this, pageIndex, objectNumber, printFlag = annotation.print](
+                            bool checked) {
+                            m_session->setAnnotationFlags(pageIndex, objectNumber, printFlag,
+                                                          checked);
+                        });
+                break;
+            }
+        }
         menu.exec(m_list->viewport()->mapToGlobal(at));
     });
 
@@ -296,26 +348,86 @@ void CommentsPanel::rebuild()
     if (m_session && m_session->isLoaded() && m_session->document()->isPdf())
         found = core::annotations::all(*m_session->document());
 
+    // Replies hang under the annotation they answer (inReplyTo), so a thread
+    // reads top to bottom instead of scattering by page position. A reply
+    // whose parent is not shown - deleted, or a form widget - stands alone,
+    // and a cycle in a damaged file degrades to plain rows rather than
+    // looping or dropping comments.
+    QList<core::Annotation> shown;
+    QHash<int, int> shownIndex; // object number -> position in `shown`
     for (const core::Annotation &annotation : found) {
         if (!annotation.editable)
             continue;
+        shownIndex.insert(annotation.objectNumber, shown.size());
+        shown.append(annotation);
+    }
+    QHash<int, QList<int>> repliesOf; // parent object number -> child positions
+    QList<int> roots;
+    for (int index = 0; index < shown.size(); ++index) {
+        const int parent = shown.at(index).inReplyTo;
+        if (parent != 0 && parent != shown.at(index).objectNumber
+            && shownIndex.contains(parent))
+            repliesOf[parent].append(index);
+        else
+            roots.append(index);
+    }
+    QList<QPair<int, int>> ordered; // (position in shown, reply depth)
+    QSet<int> placed;
+    const std::function<void(int, int)> place = [&](int index, int depth) {
+        if (placed.contains(index))
+            return;
+        placed.insert(index);
+        ordered.append({index, depth});
+        for (const int child : repliesOf.value(shown.at(index).objectNumber))
+            place(child, depth + 1);
+    };
+    for (const int root : roots)
+        place(root, 0);
+    for (int index = 0; index < shown.size(); ++index)
+        place(index, 0); // Anything left is part of a reply cycle.
+
+    int resolvedCount = 0;
+    for (const auto &[index, depth] : ordered) {
+        const core::Annotation &annotation = shown.at(index);
+        resolvedCount += annotation.resolved ? 1 : 0;
 
         auto *item = new QListWidgetItem(m_list);
         item->setData(pageRole, annotation.pageIndex);
         item->setData(objectRole, annotation.objectNumber);
+        item->setData(resolvedRole, annotation.resolved);
 
         const QString author = annotation.author.isEmpty() ? tr("You") : annotation.author;
-        item->setText(QStringLiteral("%1\n%2 · %3")
-                          .arg(previewFor(annotation))
-                          .arg(tr("Page %1").arg(annotation.pageIndex + 1))
-                          .arg(author));
-        // Tinted with the annotation's own colour, so the list reads like the page.
-        const QColor tint = annotation.color.isValid() ? annotation.color
-                                                       : Theme::instance().palette().textMuted;
-        item->setIcon(Theme::instance().icon(iconNameFor(annotation.type), tint));
+        QString meta = tr("Page %1 · %2").arg(annotation.pageIndex + 1).arg(author);
+        if (depth > 0)
+            meta = tr("Reply · %1").arg(meta);
+        if (annotation.resolved)
+            meta += tr(" · Resolved");
+        // Indent by depth, capped so a deep thread stays readable in a
+        // narrow panel; the "Reply" label carries the meaning for anyone
+        // who cannot see the indent.
+        const QString indent = QString(qMin(depth, 4) * 3, QLatin1Char(' '));
+        item->setText(QStringLiteral("%1%2\n%1%3").arg(indent, previewFor(annotation), meta));
+        // Resolved threads recede: muted text and a check instead of the
+        // markup glyph, so open comments are what the eye lands on.
+        if (annotation.resolved) {
+            item->setIcon(Theme::instance().icon(QStringLiteral("check"),
+                                                 Theme::instance().palette().textMuted));
+            item->setForeground(Theme::instance().palette().textMuted);
+        } else {
+            // Tinted with the annotation's own colour, so the list reads
+            // like the page.
+            const QColor tint = annotation.color.isValid()
+                ? annotation.color
+                : Theme::instance().palette().textMuted;
+            item->setIcon(Theme::instance().icon(iconNameFor(annotation.type), tint));
+        }
         QString tip = annotation.contents.isEmpty()
             ? core::annotations::displayName(annotation.type)
             : annotation.contents;
+        if (annotation.resolved)
+            tip += tr("\nResolved");
+        else if (!annotation.state.isEmpty())
+            tip += tr("\nState: %1").arg(annotation.state);
         if (annotation.hidden)
             tip += tr("\nHidden on screen and in print");
         else if (!annotation.print)
@@ -325,7 +437,10 @@ void CommentsPanel::rebuild()
 
     m_emptyState->setVisible(m_list->count() == 0);
     m_list->parentWidget()->setVisible(m_list->count() > 0);
-    m_summary->setText(tr("%n comment(s)", nullptr, m_list->count()));
+    QString summary = tr("%n comment(s)", nullptr, m_list->count());
+    if (resolvedCount > 0)
+        summary += tr(" · %n resolved", nullptr, resolvedCount);
+    m_summary->setText(summary);
     m_filter->setVisible(m_list->count() > 6);
     if (!m_filter->text().isEmpty())
         Q_EMIT m_filter->textChanged(m_filter->text());
@@ -339,6 +454,40 @@ void CommentsPanel::rebuild()
             }
         }
     }
+    refreshResolveButton();
+}
+
+void CommentsPanel::refreshResolveButton()
+{
+    QListWidgetItem *item = m_list->currentItem();
+    m_resolve->setEnabled(item != nullptr);
+    const bool resolved = item && item->data(resolvedRole).toBool();
+    m_resolve->setText(resolved ? tr("Reopen") : tr("Resolve"));
+    m_resolve->setIcon(icon(resolved ? QStringLiteral("comment") : QStringLiteral("check")));
+}
+
+void CommentsPanel::toggleResolvedSelected()
+{
+    QListWidgetItem *item = m_list->currentItem();
+    if (!item || !m_session) {
+        Q_EMIT statusMessage(tr("Select a comment first."));
+        return;
+    }
+    const int pageIndex = item->data(pageRole).toInt();
+    const int objectNumber = item->data(objectRole).toInt();
+    // Read the state back from the document rather than trusting the row:
+    // the canvas may have resolved it since the list was built.
+    for (const core::Annotation &annotation : m_session->annotationsOnPage(pageIndex)) {
+        if (annotation.objectNumber != objectNumber)
+            continue;
+        const bool resolved = !annotation.resolved;
+        if (m_session->setAnnotationResolved(pageIndex, objectNumber, resolved))
+            Q_EMIT statusMessage(resolved ? tr("Comment resolved.") : tr("Comment reopened."));
+        else
+            Q_EMIT statusMessage(tr("That comment could not be updated."));
+        return;
+    }
+    Q_EMIT statusMessage(tr("That comment is no longer there."));
 }
 
 void CommentsPanel::deleteSelected()

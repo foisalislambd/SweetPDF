@@ -762,6 +762,28 @@ bool setResolved(PdfDocument &document, int pageIndex, int objectNumber, bool re
                     resolved ? QStringLiteral("Completed") : QStringLiteral("None"));
 }
 
+bool setFlags(PdfDocument &document, int pageIndex, int objectNumber, bool print, bool hidden)
+{
+    document.ensureStructure();
+    const bool changed = withAnnotation(
+        document, pageIndex, objectNumber,
+        [print, hidden](fz_context *ctx, pdf_page *, pdf_annot *annot) {
+            // Read-modify-write: /F carries bits this API does not model
+            // (invisible, no-zoom, read-only, locked, …), and writing only
+            // the two known bits would silently clear them.
+            int flags = pdf_annot_flags(ctx, annot);
+            flags = print ? (flags | PDF_ANNOT_IS_PRINT) : (flags & ~PDF_ANNOT_IS_PRINT);
+            flags = hidden ? (flags | PDF_ANNOT_IS_HIDDEN) : (flags & ~PDF_ANNOT_IS_HIDDEN);
+            pdf_set_annot_flags(ctx, annot, flags);
+            pdf_set_annot_modification_date(ctx, annot, QDateTime::currentSecsSinceEpoch());
+        });
+    if (changed) {
+        if (auto page = document.page(pageIndex))
+            page->discardDisplayList();
+    }
+    return changed;
+}
+
 bool hasPendingRedactions(const PdfDocument &document, int pageIndex)
 {
     const QList<Annotation> found = onPage(document, pageIndex);
