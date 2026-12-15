@@ -117,6 +117,8 @@ core::AnnotationSpec copyOf(const core::Annotation &annotation, int pageIndex, c
             moved.append(point + delta);
         spec.strokes.append(moved);
     }
+    for (const QPointF &point : annotation.points)
+        spec.points.append(point + delta);
     spec.lineStart = annotation.lineStart + delta;
     spec.lineEnd = annotation.lineEnd + delta;
     spec.hasLineEndpoints = annotation.type == core::AnnotationType::Line;
@@ -125,9 +127,13 @@ core::AnnotationSpec copyOf(const core::Annotation &annotation, int pageIndex, c
     spec.color = annotation.color;
     spec.opacity = annotation.opacity;
     spec.borderWidth = annotation.borderWidth;
+    spec.interiorColor = annotation.interiorColor;
+    spec.fontSize = annotation.fontSize;
     spec.contents = annotation.contents;
     spec.author = annotation.author;
     spec.iconName = annotation.iconName;
+    spec.print = annotation.print;
+    spec.hidden = annotation.hidden;
     return spec;
 }
 
@@ -253,6 +259,8 @@ void MainWindow::createActions()
                       QKeySequence(), [this] { exportText(); });
     addDocumentAction(QStringLiteral("exportHtml"), tr("HTML"), QStringLiteral("convert"),
                       QKeySequence(), [this] { exportHtml(); });
+    addDocumentAction(QStringLiteral("exportSvg"), tr("SVG"), QStringLiteral("convert"),
+                      QKeySequence(), [this] { exportSvg(); });
 
     // Find and clipboard
     addDocumentAction(QStringLiteral("find"), tr("Find"), QStringLiteral("search"),
@@ -351,12 +359,46 @@ void MainWindow::createActions()
         const core::Tool tool = definition.tool;
         connect(entry, &QAction::triggered, this, [this, tool] {
             if (auto *session = currentSession()) {
+                // Picking a session tool leaves any vertex shape behind, even
+                // Rectangle, whose session tool is the one vertex tools park on.
+                if (PageView *view = currentView())
+                    view->setVertexTool(PageView::VertexTool::None);
                 session->setTool(tool);
                 revealToolOptions();
             }
         });
     }
     action(QStringLiteral("toolSelect"))->setChecked(true);
+
+    // Polygon/polyline have no core::Tool entry yet, so they arm the view
+    // directly and park the session on Shape for its tool options.
+    const struct {
+        const char *id;
+        QString text;
+        QString iconName;
+        PageView::VertexTool vertexTool;
+    } vertexTools[] = {
+        { "toolPolygon", tr("Polygon"), QStringLiteral("shape"), PageView::VertexTool::Polygon },
+        { "toolPolyline", tr("Polyline"), QStringLiteral("line"),
+          PageView::VertexTool::PolyLine },
+    };
+    for (const auto &definition : vertexTools) {
+        QAction *entry = makeAction(QString::fromLatin1(definition.id), definition.text,
+                                    definition.iconName);
+        entry->setCheckable(true);
+        toolGroup->addAction(entry);
+        m_documentActions.append(entry);
+        const PageView::VertexTool vertexTool = definition.vertexTool;
+        connect(entry, &QAction::triggered, this, [this, vertexTool] {
+            auto *session = currentSession();
+            PageView *view = currentView();
+            if (!session || !view || !requireEditableDocument())
+                return;
+            session->setTool(core::Tool::Shape);
+            view->setVertexTool(vertexTool);
+            revealToolOptions();
+        });
+    }
 
     QAction *deleteAnnotation = makeAction(QStringLiteral("deleteAnnotation"), tr("Delete"),
                                           QStringLiteral("trash"));
@@ -535,6 +577,8 @@ void MainWindow::createActions()
                       [this] { addLinkToPage(); });
     addDocumentAction(QStringLiteral("manageLinks"), tr("Edit Links"), QStringLiteral("link"),
                       QKeySequence(), [this] { manageLinks(); });
+    addDocumentAction(QStringLiteral("removeAllLinks"), tr("Remove All Links"),
+                      QStringLiteral("trash"), QKeySequence(), [this] { removeAllLinks(); });
     addDocumentAction(QStringLiteral("replaceAll"), tr("Replace All"), QStringLiteral("edit-text"),
                       QKeySequence(), [this] { replaceAllText(); });
     addDocumentAction(QStringLiteral("addFormField"), tr("New Field"), QStringLiteral("form"),
@@ -754,6 +798,11 @@ void MainWindow::createActions()
     addDocumentAction(QStringLiteral("bookmarkPage"), tr("Bookmark This Page"),
                       QStringLiteral("bookmark"), QKeySequence(Qt::CTRL | Qt::Key_D),
                       [this] { bookmarkCurrentPage(); });
+    addDocumentAction(QStringLiteral("zoomArea"), tr("Zoom Area"),
+                      QStringLiteral("zoom-area"), QKeySequence(Qt::Key_Z), [this] {
+                          if (PageView *view = currentView())
+                              view->beginZoomArea();
+                      });
     addDocumentAction(QStringLiteral("zoomSelection"), tr("Zoom to Selection"),
                       QStringLiteral("zoom-area"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Z),
                       [this] {
@@ -805,6 +854,8 @@ void MainWindow::createActions()
     shortCaption(QStringLiteral("layoutTwoContinuous"), tr("Two Scroll"));
     shortCaption(QStringLiteral("bookmarkPage"), tr("Bookmark"));
     shortCaption(QStringLiteral("zoomSelection"), tr("Zoom Sel."));
+    shortCaption(QStringLiteral("zoomArea"), tr("Zoom Area"));
+    shortCaption(QStringLiteral("removeAllLinks"), tr("Remove All"));
     shortCaption(QStringLiteral("fitPage"), tr("Page"));
     shortCaption(QStringLiteral("fitWidth"), tr("Width"));
     shortCaption(QStringLiteral("toggleSidebar"), tr("Nav"));
@@ -862,6 +913,7 @@ void MainWindow::createAppMenu()
     exportMenu->addAction(action(QStringLiteral("exportImages")));
     exportMenu->addAction(action(QStringLiteral("exportText")));
     exportMenu->addAction(action(QStringLiteral("exportHtml")));
+    exportMenu->addAction(action(QStringLiteral("exportSvg")));
     exportMenu->addAction(action(QStringLiteral("exportComments")));
     exportMenu->addAction(action(QStringLiteral("exportDocx")));
     exportMenu->addAction(action(QStringLiteral("exportXlsx")));
@@ -893,6 +945,7 @@ void MainWindow::createAppMenu()
     edit->addAction(action(QStringLiteral("addImage")));
     edit->addAction(action(QStringLiteral("addLink")));
     edit->addAction(action(QStringLiteral("manageLinks")));
+    edit->addAction(action(QStringLiteral("removeAllLinks")));
     edit->addAction(action(QStringLiteral("replaceAll")));
     edit->addSeparator();
     edit->addAction(action(QStringLiteral("commandPalette")));
@@ -905,6 +958,8 @@ void MainWindow::createAppMenu()
     view->addAction(action(QStringLiteral("actualSize")));
     view->addAction(action(QStringLiteral("fitPage")));
     view->addAction(action(QStringLiteral("fitWidth")));
+    view->addAction(action(QStringLiteral("zoomArea")));
+    view->addAction(action(QStringLiteral("zoomSelection")));
     view->addSeparator();
     view->addAction(action(QStringLiteral("layoutSingle")));
     view->addAction(action(QStringLiteral("layoutContinuous")));
@@ -1051,9 +1106,12 @@ void MainWindow::createRibbon()
     editShapes->addAction(action(QStringLiteral("addLine")));
     editShapes->addAction(action(QStringLiteral("addArrow")));
     editShapes->addAction(action(QStringLiteral("addCallout")));
+    editShapes->addAction(action(QStringLiteral("toolPolygon")));
+    editShapes->addAction(action(QStringLiteral("toolPolyline")));
     RibbonGroup *editLinks = editPage->addGroup(tr("Links"));
     editLinks->addAction(action(QStringLiteral("addLink")));
     editLinks->addAction(action(QStringLiteral("manageLinks")));
+    editLinks->addCompactAction(action(QStringLiteral("removeAllLinks")));
     RibbonGroup *editReplace = editPage->addGroup(tr("Replace"));
     editReplace->addAction(action(QStringLiteral("replaceAll")));
     RibbonGroup *editClipboard = editPage->addGroup(tr("Clipboard"));
@@ -1074,6 +1132,8 @@ void MainWindow::createRibbon()
     drawing->addAction(action(QStringLiteral("toolNote")));
     drawing->addAction(action(QStringLiteral("toolStamp")));
     drawing->addAction(action(QStringLiteral("addText")));
+    drawing->addAction(action(QStringLiteral("toolPolygon")));
+    drawing->addAction(action(QStringLiteral("toolPolyline")));
     RibbonGroup *commentManage = commentPage->addGroup(tr("Manage"));
     commentManage->addAction(action(QStringLiteral("deleteAnnotation")));
     commentManage->addAction(action(QStringLiteral("duplicateSelection")));
@@ -1120,6 +1180,7 @@ void MainWindow::createRibbon()
     zoomGroup->addAction(action(QStringLiteral("presentation")));
     zoomGroup->addAction(action(QStringLiteral("copyPageImage")));
     zoomGroup->addAction(action(QStringLiteral("zoomSelection")));
+    zoomGroup->addAction(action(QStringLiteral("zoomArea")));
     RibbonGroup *layoutGroup = viewPage->addGroup(tr("Layout"));
     layoutGroup->addAction(action(QStringLiteral("layoutSingle")));
     layoutGroup->addAction(action(QStringLiteral("layoutContinuous")));
@@ -1156,6 +1217,7 @@ void MainWindow::createRibbon()
     exportGroup->addAction(action(QStringLiteral("exportImages")));
     exportGroup->addAction(action(QStringLiteral("exportText")));
     exportGroup->addAction(action(QStringLiteral("exportHtml")));
+    exportGroup->addAction(action(QStringLiteral("exportSvg")));
     exportGroup->addCompactAction(action(QStringLiteral("exportDocx")));
     exportGroup->addCompactAction(action(QStringLiteral("exportXlsx")));
     exportGroup->addCompactAction(action(QStringLiteral("exportPptx")));
@@ -1837,14 +1899,42 @@ void MainWindow::removeAllComments()
     if (choice != QMessageBox::Yes)
         return;
 
-    session->undoStack()->beginMacro(tr("Remove comments"));
-    int removed = 0;
-    for (const core::Annotation &annotation : removable) {
-        if (session->removeAnnotation(annotation))
-            ++removed;
-    }
-    session->undoStack()->endMacro();
+    const int removed = session->removeAllAnnotations();
     report(tr("Removed %n comment(s).", nullptr, removed));
+}
+
+void MainWindow::removeAllLinks()
+{
+    auto *session = currentSession();
+    if (!session || !requireEditableDocument())
+        return;
+
+    int total = 0;
+    for (int index = 0; index < session->pageCount(); ++index)
+        total += int(core::content::linksOnPage(*session->document(), index).size());
+    if (total == 0) {
+        report(tr("This document has no links."));
+        return;
+    }
+    const auto choice = QMessageBox::question(
+        this, tr("Remove all links"),
+        tr("Delete %n link(s) from every page? This can be undone.", nullptr, total),
+        QMessageBox::Cancel | QMessageBox::Yes, QMessageBox::Cancel);
+    if (choice != QMessageBox::Yes)
+        return;
+
+    int removed = 0;
+    QString error;
+    const bool done = session->applyStructuralEdit(
+        tr("Remove all links"),
+        [&removed](core::PdfDocument &document) {
+            removed = core::content::removeAllLinks(document);
+        },
+        &error);
+    if (done)
+        report(tr("Removed %n link(s).", nullptr, removed));
+    else
+        reportError(tr("Could not remove the links"), error);
 }
 
 void MainWindow::exportComments()
@@ -1868,26 +1958,19 @@ void MainWindow::exportComments()
     if (path.isEmpty())
         return;
 
-    QString text;
-    for (const core::Annotation &annotation : comments) {
-        text += tr("Page %1 — %2")
-                    .arg(annotation.pageIndex + 1)
-                    .arg(core::annotations::displayName(annotation.type));
-        if (!annotation.author.isEmpty())
-            text += tr(" — %1").arg(annotation.author);
-        text += QLatin1Char('\n');
-        if (!annotation.contents.isEmpty())
-            text += annotation.contents + QLatin1Char('\n');
-        text += QLatin1Char('\n');
+    const QString text = core::exporter::annotationSummary(*session->document());
+    if (text.isEmpty()) {
+        report(tr("This document has no comments."));
+        return;
     }
 
     QSaveFile file(path);
-    const QByteArray bytes = text.toUtf8();
+    const QByteArray bytes = (text + QLatin1Char('\n')).toUtf8();
     if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) {
         reportError(tr("Could not write the file"), file.errorString());
         return;
     }
-    report(tr("Exported %n comment(s).", nullptr, comments.size()));
+    report(tr("Comment summary written to %1.").arg(QFileInfo(path).fileName()));
 }
 
 void MainWindow::showDocumentStats()
@@ -2768,6 +2851,86 @@ void MainWindow::exportHtml()
     });
 }
 
+void MainWindow::exportSvg()
+{
+    auto *session = currentSession();
+    if (!session || !session->isLoaded())
+        return;
+    if (!session->document()->permissions().copy) {
+        reportError(tr("Not permitted"), tr("This document does not allow copying content."));
+        return;
+    }
+
+    bool accepted = false;
+    const QString scope = QInputDialog::getItem(
+        this, tr("Export SVG"), tr("Pages:"),
+        { tr("Current page"), tr("All pages"), tr("Page range…") }, 0, false, &accepted);
+    if (!accepted)
+        return;
+
+    QList<int> pages;
+    if (scope == tr("Current page")) {
+        pages = { session->currentPage() };
+    } else if (scope == tr("All pages")) {
+        for (int index = 0; index < session->pageCount(); ++index)
+            pages.append(index);
+    } else {
+        const QString range = QInputDialog::getText(
+            this, tr("Export SVG"), tr("Pages (for example 1-3, 5):"), QLineEdit::Normal,
+            QString::number(session->currentPage() + 1), &accepted);
+        if (!accepted || range.trimmed().isEmpty())
+            return;
+        pages = parsePageRange(range, session->pageCount());
+    }
+    if (pages.isEmpty()) {
+        report(tr("No pages matched that range."));
+        return;
+    }
+
+    // One page keeps the exact name the user picks; several pages are numbered
+    // beside it, the way image export names its files.
+    const QString path = QFileDialog::getSaveFileName(
+        this, tr("Export SVG"),
+        suggestedPath(pages.size() == 1
+                          ? tr("-page%1").arg(pages.first() + 1)
+                          : QString(),
+                      QStringLiteral("svg")),
+        tr("SVG files (*.svg)"));
+    if (path.isEmpty())
+        return;
+
+    const QFileInfo target(path);
+    const auto pagePath = [&target, &pages](int pageIndex) {
+        if (pages.size() == 1)
+            return target.filePath();
+        return target.dir().filePath(QStringLiteral("%1-%2.svg")
+                                         .arg(target.completeBaseName())
+                                         .arg(pageIndex + 1, 3, 10, QLatin1Char('0')));
+    };
+
+    runWithProgress(tr("Exporting %n page(s) as SVG…", nullptr, int(pages.size())),
+                    [&](const std::function<bool(int, int)> &progress) {
+                        int written = 0;
+                        try {
+                            for (const int pageIndex : pages) {
+                                if (!progress(written, int(pages.size())))
+                                    return false;
+                                core::exporter::pageToSvg(*session->document(), pageIndex,
+                                                          pagePath(pageIndex));
+                                ++written;
+                            }
+                        } catch (const std::exception &failure) {
+                            reportError(tr("Could not export"),
+                                        QString::fromUtf8(failure.what()));
+                            return true;
+                        }
+                        progress(written, int(pages.size()));
+                        report(tr("Wrote %n SVG file(s) to %1.", nullptr, written)
+                                   .arg(target.absolutePath()));
+                        return true;
+                    });
+}
+
 // --- Page commands ---------------------------------------------------------
 
 void MainWindow::insertBlankPage()
@@ -2834,18 +2997,11 @@ void MainWindow::reversePages()
         report(tr("There is only one page."));
         return;
     }
-
-    QList<int> order;
-    for (int index = session->pageCount() - 1; index >= 0; --index)
-        order.append(index);
-
-    QString error;
-    if (session->applyStructuralEdit(
-            tr("Reverse pages"),
-            [order](core::PdfDocument &document) { document.reorderPages(order); }, &error))
+    if (session->reversePages())
         report(tr("Page order reversed."));
     else
-        reportError(tr("Could not reverse the pages"), error);
+        reportError(tr("Could not reverse the pages"),
+                    tr("The page order could not be changed."));
 }
 
 void MainWindow::rotateAllPages()
@@ -5017,6 +5173,15 @@ void MainWindow::syncToolActions()
     if (!session)
         return;
 
+    if (PageView *view = currentView(); view && view->vertexTool() != PageView::VertexTool::None) {
+        const char *vertexId = view->vertexTool() == PageView::VertexTool::Polygon
+            ? "toolPolygon"
+            : "toolPolyline";
+        if (QAction *entry = action(QString::fromLatin1(vertexId)))
+            entry->setChecked(true);
+        return;
+    }
+
     const core::Tool tool = session->tool();
     const char *id = "toolSelect";
     switch (tool) {
@@ -5165,6 +5330,11 @@ void MainWindow::showShortcuts()
     rows.append({ tr("First / last page"), tr("Ctrl+Home / Ctrl+End") });
     rows.append({ tr("Zoom"), tr("Ctrl+mouse wheel") });
     rows.append({ tr("Pan temporarily"), tr("Middle mouse drag") });
+    rows.append({ tr("Select a word / a line"), tr("Double-click / triple-click") });
+    rows.append({ tr("Finish a polygon or polyline"),
+                  tr("Enter, double-click, or click the first corner") });
+    rows.append({ tr("Remove the last polygon point"), tr("Backspace") });
+    rows.append({ tr("Cancel a shape, placement or marquee zoom"), tr("Esc") });
     std::sort(rows.begin(), rows.end(),
               [](const QPair<QString, QString> &a, const QPair<QString, QString> &b) {
                   return a.first < b.first;

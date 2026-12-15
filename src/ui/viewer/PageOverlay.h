@@ -24,6 +24,8 @@ struct PageOverlay
     QList<QRectF> extraSelected; ///< Further annotations in the same selection.
 
     QList<QPolygonF> strokes; ///< Freehand stroke in progress.
+    QPolygonF pendingPolygon; ///< Polygon/polyline vertices plus the hover point.
+    bool pendingPolygonClosed = false; ///< True for a polygon (closing edge shown).
     QRectF pendingShape;      ///< Rectangle, ellipse or redaction being dragged.
     QPointF pendingLineStart; ///< Line / arrow drag start.
     QPointF pendingLineEnd;   ///< Line / arrow drag end.
@@ -32,13 +34,15 @@ struct PageOverlay
     PendingShape pendingShapeKind = PendingShape::None;
 
     QColor toolColor;    ///< Colour of the pending stroke or shape.
+    QColor toolFill;     ///< Fill of the pending polygon; invalid means none.
     qreal toolWidth = 2.0;
 
     bool isEmpty() const
     {
         return selection.isEmpty() && matches.isEmpty() && activeMatch.isNull()
             && selectedAnnotation.isNull() && extraSelected.isEmpty() && strokes.isEmpty()
-            && pendingShape.isNull() && pendingShapeKind == PendingShape::None;
+            && pendingShape.isNull() && pendingShapeKind == PendingShape::None
+            && pendingPolygon.isEmpty();
     }
 
     bool operator==(const PageOverlay &other) const
@@ -51,6 +55,8 @@ struct PageOverlay
             && pendingLineStart == other.pendingLineStart
             && pendingLineEnd == other.pendingLineEnd
             && pendingShapeKind == other.pendingShapeKind && toolColor == other.toolColor
+            && pendingPolygon == other.pendingPolygon
+            && pendingPolygonClosed == other.pendingPolygonClosed && toolFill == other.toolFill
             && qFuzzyCompare(toolWidth, other.toolWidth);
     }
 };

@@ -313,6 +313,18 @@ void PageView::applyTool()
         refreshOverlay(page);
     }
     m_selectingText = false;
+    // A session-tool change leaves any vertex shape or armed marquee behind.
+    // (Arming a vertex tool parks the session on Shape first, then sets the
+    // vertex mode, so this does not fight that order.)
+    if (m_vertexTool != VertexTool::None || !m_vertexPoints.isEmpty()) {
+        const int page = m_vertexPage;
+        m_vertexTool = VertexTool::None;
+        m_vertexPoints.clear();
+        m_vertexPage = -1;
+        m_hasVertexHover = false;
+        refreshOverlay(page);
+    }
+    m_zoomAreaArmed = false;
 
     // The rubber band is never used: dragging on a page selects text, and the
     // hand tool or the middle button pans.
@@ -510,13 +522,21 @@ void PageView::actualSize()
 void PageView::zoomToSelection()
 {
     const QList<QRectF> boxes = selectionBoxes();
-    PageItem *item = itemForPage(m_selectionPage);
-    if (!item || boxes.isEmpty())
+    if (boxes.isEmpty())
         return;
 
     QRectF area = boxes.first();
     for (const QRectF &box : boxes)
         area = area.united(box);
+    zoomToPageRect(m_selectionPage, area);
+}
+
+void PageView::zoomToPageRect(int pageIndex, const QRectF &area)
+{
+    PageItem *item = itemForPage(pageIndex);
+    if (!item || area.isEmpty())
+        return;
+
     const QRectF inScene = item->mapRectToScene(item->pageToItem().mapRect(area));
     if (inScene.isEmpty())
         return;
@@ -524,7 +544,7 @@ void PageView::zoomToSelection()
     const qreal margin = 24.0;
     const qreal scaleX = qMax(1.0, viewport()->width() - margin * 2) / inScene.width();
     const qreal scaleY = qMax(1.0, viewport()->height() - margin * 2) / inScene.height();
-    // Centre the selection: anchor its centre to the viewport centre.
+    // Centre the area: anchor its centre to the viewport centre.
     m_zoomAnchorViewport = viewport()->rect().center();
     m_zoomAnchorScene = inScene.center();
     m_zoomAnchorValid = true;
@@ -628,6 +648,15 @@ void PageView::refreshOverlay(int pageIndex)
         }
     }
 
+    if (pageIndex == m_vertexPage && !m_vertexPoints.isEmpty()) {
+        overlay.pendingPolygon = QPolygonF(m_vertexPoints);
+        if (m_hasVertexHover)
+            overlay.pendingPolygon.append(m_vertexHover);
+        overlay.pendingPolygonClosed = m_vertexTool == VertexTool::Polygon;
+        overlay.toolWidth = m_session->markupBorderWidth();
+        overlay.toolFill = m_session->markupFill();
+    }
+
     if (pageIndex == m_drawPage) {
         overlay.strokes = m_strokes;
         if (!m_currentStroke.isEmpty())
@@ -637,7 +666,13 @@ void PageView::refreshOverlay(int pageIndex)
         if (!m_pendingShape.isNull()
             || (m_drawing && isLineTool(m_session->tool()))) {
             overlay.pendingShape = m_pendingShape;
-            switch (m_placement != Placement::None ? core::Tool::Shape : m_session->tool()) {
+            if (m_zoomAreaArmed) {
+                // Marquee zoom reads as a selection, not as markup: accent
+                // colour, hairline, whatever the markup settings say.
+                overlay.pendingShapeKind = PageOverlay::PendingShape::Rectangle;
+                overlay.toolColor = Theme::instance().palette().accent;
+                overlay.toolWidth = 1.0 / qMax(0.05, m_session->zoom());
+            } else switch (m_placement != Placement::None ? core::Tool::Shape : m_session->tool()) {
             case core::Tool::Ellipse:
                 overlay.pendingShapeKind = PageOverlay::PendingShape::Ellipse;
                 break;
@@ -1043,6 +1078,77 @@ bool PageView::createStampAt(int pageIndex, const QPointF &pagePoint)
     spec.color = m_session->markupColor();
     spec.author = m_session->author();
     return m_session->addAnnotation(spec);
+}
+
+void PageView::setVertexTool(VertexTool tool)
+{
+    cancelVertexShape();
+    m_vertexTool = tool;
+    if (tool != VertexTool::None) {
+        viewport()->setCursor(Qt::CrossCursor);
+        setFocus();
+        Q_EMIT statusMessage(tool == VertexTool::Polygon
+                                 ? tr("Click each corner; Enter, double-click or the first "
+                                      "corner finishes, Esc cancels.")
+                                 : tr("Click each point; Enter or double-click finishes, "
+                                      "Esc cancels."));
+    }
+}
+
+void PageView::cancelVertexShape()
+{
+    const int page = m_vertexPage;
+    m_vertexPoints.clear();
+    m_vertexPage = -1;
+    m_hasVertexHover = false;
+    if (page >= 0)
+        refreshOverlay(page);
+}
+
+void PageView::finishVertexShape()
+{
+    const VertexTool tool = m_vertexTool;
+    const int page = m_vertexPage;
+    QList<QPointF> points = m_vertexPoints;
+    // A double-click lands as two presses at (nearly) the same spot; the
+    // duplicate final vertex would make a zero-length edge.
+    while (points.size() > 1
+           && QPointF::dotProduct(points.last() - points.at(points.size() - 2),
+                                  points.last() - points.at(points.size() - 2))
+               < 1.0)
+        points.removeLast();
+    cancelVertexShape();
+
+    const int needed = tool == VertexTool::Polygon ? 3 : 2;
+    if (tool == VertexTool::None || page < 0 || points.size() < needed) {
+        if (tool != VertexTool::None)
+            Q_EMIT statusMessage(tr("Not enough points; nothing was added."));
+        return;
+    }
+
+    core::AnnotationSpec spec;
+    spec.type = tool == VertexTool::Polygon ? core::AnnotationType::Polygon
+                                            : core::AnnotationType::PolyLine;
+    spec.pageIndex = page;
+    spec.points = points;
+    spec.color = m_session->markupColor();
+    spec.interiorColor = tool == VertexTool::Polygon ? m_session->markupFill() : QColor();
+    spec.opacity = m_session->markupOpacity();
+    spec.borderWidth = m_session->markupBorderWidth();
+    spec.author = m_session->author();
+    if (!m_session->addAnnotation(spec))
+        Q_EMIT statusMessage(tr("The shape could not be added."));
+    // The tool stays armed for the next shape, like Rectangle does.
+}
+
+void PageView::beginZoomArea()
+{
+    cancelVertexShape();
+    m_vertexTool = VertexTool::None;
+    m_zoomAreaArmed = true;
+    viewport()->setCursor(Qt::CrossCursor);
+    setFocus();
+    Q_EMIT statusMessage(tr("Drag a box to zoom into it; Esc cancels."));
 }
 
 void PageView::commitPendingAnnotation()
@@ -1456,6 +1562,43 @@ void PageView::mousePressEvent(QMouseEvent *event)
         if (item) {
             const int pageIndex = item->pageIndex();
 
+            // An armed marquee zoom takes the drag before any tool does.
+            if (m_zoomAreaArmed) {
+                m_drawPage = pageIndex;
+                m_drawing = true;
+                m_shapeOrigin = pagePoint;
+                m_pendingShape = QRectF(pagePoint, pagePoint);
+                refreshOverlay(pageIndex);
+                event->accept();
+                return;
+            }
+
+            // Vertex tools collect one corner per click.
+            if (m_vertexTool != VertexTool::None) {
+                if (m_vertexPage >= 0 && pageIndex != m_vertexPage) {
+                    Q_EMIT statusMessage(tr("Finish this shape before starting on "
+                                            "another page."));
+                    event->accept();
+                    return;
+                }
+                const qreal closeEnough = 8.0 / qMax(0.05, m_session->zoom());
+                if (m_vertexTool == VertexTool::Polygon && m_vertexPoints.size() >= 3
+                    && QPointF::dotProduct(pagePoint - m_vertexPoints.first(),
+                                           pagePoint - m_vertexPoints.first())
+                        <= closeEnough * closeEnough) {
+                    finishVertexShape();
+                    event->accept();
+                    return;
+                }
+                m_vertexPage = pageIndex;
+                m_vertexPoints.append(pagePoint);
+                m_vertexHover = pagePoint;
+                m_hasVertexHover = true;
+                refreshOverlay(pageIndex);
+                event->accept();
+                return;
+            }
+
             // An armed picture or link takes the drag before any tool does.
             if (m_placement != Placement::None) {
                 m_drawPage = pageIndex;
@@ -1611,6 +1754,16 @@ void PageView::mousePressEvent(QMouseEvent *event)
 
 void PageView::mouseMoveEvent(QMouseEvent *event)
 {
+    if (m_vertexTool != VertexTool::None && !m_vertexPoints.isEmpty()
+        && !(event->buttons() & Qt::LeftButton)) {
+        if (PageItem *item = itemForPage(m_vertexPage)) {
+            m_vertexHover = item->toPagePoint(
+                item->mapFromScene(mapToScene(event->position().toPoint())));
+            m_hasVertexHover = true;
+            refreshOverlay(m_vertexPage);
+        }
+    }
+
     if (m_selectingText && (event->buttons() & Qt::LeftButton)) {
         QPointF pagePoint;
         // Clamped to the page the selection started on: dragging past the edge
@@ -1645,7 +1798,7 @@ void PageView::mouseMoveEvent(QMouseEvent *event)
                 pagePoint.setX(qBound(0.0, pagePoint.x(), page.width()));
                 pagePoint.setY(qBound(0.0, pagePoint.y(), page.height()));
             }
-            if (m_placement != Placement::None)
+            if (m_zoomAreaArmed || m_placement != Placement::None)
                 m_pendingShape = QRectF(m_shapeOrigin, pagePoint).normalized();
             else if (m_session->tool() == core::Tool::Draw) {
                 // Drop points closer than about a screen pixel: raw move events
@@ -1674,6 +1827,11 @@ void PageView::mouseDoubleClickEvent(QMouseEvent *event)
     QPointF pagePoint;
     PageItem *item = pageAt(event->position().toPoint(), &pagePoint);
     if (item && event->button() == Qt::LeftButton) {
+        if (m_vertexTool != VertexTool::None && !m_vertexPoints.isEmpty()) {
+            finishVertexShape();
+            event->accept();
+            return;
+        }
         const core::Annotation hit = annotationAt(item->pageIndex(), pagePoint);
         if (hit.objectNumber != 0
             && (hit.type == core::AnnotationType::Note
@@ -1743,6 +1901,22 @@ void PageView::mouseReleaseEvent(QMouseEvent *event)
     }
 
     if (m_drawing && event->button() == Qt::LeftButton) {
+        if (m_zoomAreaArmed) {
+            const int page = m_drawPage;
+            const QRectF area = m_pendingShape.normalized();
+            m_zoomAreaArmed = false;
+            m_drawing = false;
+            m_drawPage = -1;
+            m_pendingShape = QRectF();
+            refreshOverlay(page);
+            applyTool();
+            if (area.width() > 4 && area.height() > 4)
+                zoomToPageRect(page, area);
+            else
+                Q_EMIT statusMessage(tr("Drag a box to zoom into it."));
+            event->accept();
+            return;
+        }
         if (m_placement != Placement::None) {
             commitPlacement();
             event->accept();
@@ -1859,7 +2033,35 @@ void PageView::keyPressEvent(QKeyEvent *event)
         event->accept();
         return;
     }
+    if ((event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter)
+        && m_vertexTool != VertexTool::None && !m_vertexPoints.isEmpty()) {
+        finishVertexShape();
+        event->accept();
+        return;
+    }
+    if (event->key() == Qt::Key_Backspace && !m_vertexPoints.isEmpty()) {
+        const int page = m_vertexPage;
+        m_vertexPoints.removeLast();
+        if (m_vertexPoints.isEmpty())
+            m_vertexPage = -1;
+        refreshOverlay(page);
+        event->accept();
+        return;
+    }
     if (event->key() == Qt::Key_Escape) {
+        if (!m_vertexPoints.isEmpty()) {
+            cancelVertexShape();
+            Q_EMIT statusMessage(tr("Cancelled."));
+            event->accept();
+            return;
+        }
+        if (m_zoomAreaArmed) {
+            m_zoomAreaArmed = false;
+            applyTool();
+            Q_EMIT statusMessage(tr("Cancelled."));
+            event->accept();
+            return;
+        }
         if (isPlacing()) {
             cancelPlacement();
             Q_EMIT statusMessage(tr("Cancelled."));
