@@ -50,6 +50,8 @@ void PageItem::refreshGeometry()
 
 void PageItem::discardBitmap()
 {
+    if (m_bitmap.isNull() && qFuzzyIsNull(m_bitmapScale))
+        return;
     m_bitmap = QImage();
     m_bitmapScale = 0.0;
     update();
@@ -62,6 +64,10 @@ QRectF PageItem::pageRect() const
 
 void PageItem::setOverlay(const PageOverlay &overlay)
 {
+    // Search and selection refresh overlays far more often than they change;
+    // repainting a full page for an identical overlay is pure scroll jank.
+    if (m_overlay == overlay)
+        return;
     m_overlay = overlay;
     update();
 }

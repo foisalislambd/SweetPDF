@@ -59,6 +59,7 @@ Q_SIGNALS:
 
 protected:
     void keyPressEvent(QKeyEvent *event) override;
+    bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
     void restartSearch();
@@ -87,6 +88,10 @@ private:
     QTimer *m_scanner = nullptr;
     QString m_needle;
     int m_nextPageToScan = 0;
+    /// Page the scan started from, captured once. Re-reading the current page
+    /// per chunk would shift the wrap-around mapping as soon as the view jumps
+    /// to the first hit, scanning some pages twice and skipping others.
+    int m_scanStartPage = 0;
     /// Every hit in reading order, which is what "next" and "previous" walk.
     QList<Hit> m_hits;
     QHash<int, QList<sweet::core::TextRange>> m_byPage;

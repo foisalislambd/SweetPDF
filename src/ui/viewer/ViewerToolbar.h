@@ -28,11 +28,13 @@ private:
     void reposition();
     void setCompact(bool compact);
     void syncZoomBox(qreal zoom);
+    void syncLayoutButton();
     QToolButton *addButton(const QString &iconName, const QString &tooltip, bool checkable);
 
     PageView *m_view = nullptr;
     QComboBox *m_zoomBox = nullptr;
     QFrame *m_fitDivider = nullptr;
+    QToolButton *m_layoutButton = nullptr;
     QList<QToolButton *> m_fitButtons;
     bool m_syncingZoom = false;
     bool m_compact = false;

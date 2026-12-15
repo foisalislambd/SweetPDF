@@ -17,7 +17,10 @@
 #include <QMouseEvent>
 #include <QPixmap>
 #include <QPushButton>
+#include <QAction>
+#include <QKeyEvent>
 #include <QResizeEvent>
+#include <QTimer>
 #include <QScrollArea>
 #include <QSize>
 #include <QUrl>
@@ -62,7 +65,8 @@ QColor inkColor(Ink ink)
 class Card : public QFrame
 {
 public:
-    Card(const QString &name, std::function<void()> onClick, QWidget *parent)
+    Card(const QString &name, std::function<void()> onClick, QWidget *parent,
+         const QString &accessibleName = QString())
         : QFrame(parent)
         , m_onClick(std::move(onClick))
     {
@@ -70,20 +74,47 @@ public:
         setAttribute(Qt::WA_StyledBackground, true);
         setAttribute(Qt::WA_Hover, true);
         setCursor(Qt::PointingHandCursor);
+        // Tiles and recent rows are buttons in everything but class; they must
+        // be reachable and operable from the keyboard too.
+        setFocusPolicy(Qt::StrongFocus);
+        if (!accessibleName.isEmpty())
+            setAccessibleName(accessibleName);
     }
 
 protected:
+    void mousePressEvent(QMouseEvent *event) override
+    {
+        m_pressed = event->button() == Qt::LeftButton;
+        QFrame::mousePressEvent(event);
+    }
+
     void mouseReleaseEvent(QMouseEvent *event) override
     {
-        if (event->button() == Qt::LeftButton && rect().contains(event->position().toPoint())
-            && m_onClick) {
+        // Only a press that started on the card counts; releasing a drag that
+        // began elsewhere must not open a document by accident.
+        if (m_pressed && event->button() == Qt::LeftButton
+            && rect().contains(event->position().toPoint()) && m_onClick) {
             m_onClick();
         }
+        m_pressed = false;
         QFrame::mouseReleaseEvent(event);
+    }
+
+    void keyPressEvent(QKeyEvent *event) override
+    {
+        if ((event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter
+             || event->key() == Qt::Key_Space)
+            && m_onClick) {
+            m_onClick();
+            event->accept();
+            return;
+        }
+        QFrame::keyPressEvent(event);
     }
 
 private:
     std::function<void()> m_onClick;
+    bool m_pressed = false;
 };
 
 /// The tasks the home screen offers. Every id is either an action id owned by
@@ -163,7 +194,7 @@ QString describeSize(qint64 bytes)
 /// place than a date, but only while the date is still recent.
 QString describeWhen(const QDateTime &when)
 {
-    const qint64 days = when.daysTo(QDateTime::currentDateTime());
+    const qint64 days = when.date().daysTo(QDate::currentDate());
     if (days <= 0) {
         return WelcomeView::tr("Today %1")
             .arg(QLocale::system().toString(when.time(), QLocale::ShortFormat));
@@ -238,6 +269,13 @@ void WelcomeView::relayout()
     else if (available < 1000)
         columns = 2;
     placeTiles(columns);
+
+    // The header row (brand + title + Open button) overflows a narrow window;
+    // the brand mark is the part that can go.
+    if (m_brandMark)
+        m_brandMark->setVisible(available >= 560);
+    if (m_openButton)
+        m_openButton->setMinimumWidth(available >= 560 ? 168 : 120);
 }
 
 void WelcomeView::placeTiles(int columns)
@@ -268,7 +306,8 @@ void WelcomeView::buildHeader(QVBoxLayout *column)
     auto *row = new QHBoxLayout(header);
     row->setContentsMargins(0, 0, 0, 0);
     row->setSpacing(16);
-    row->addWidget(makeBrandMark(60, header), 0, Qt::AlignTop);
+    m_brandMark = makeBrandMark(60, header);
+    row->addWidget(m_brandMark, 0, Qt::AlignTop);
 
     auto *text = new QVBoxLayout;
     text->setSpacing(2);
@@ -293,6 +332,7 @@ void WelcomeView::buildHeader(QVBoxLayout *column)
     controls->setSpacing(8);
 
     auto *open = new QPushButton(tr("Open PDF"), header);
+    m_openButton = open;
     open->setObjectName(QStringLiteral("WelcomeOpen"));
     open->setProperty("accent", true);
     open->setMinimumWidth(168);
@@ -340,12 +380,15 @@ void WelcomeView::buildTiles(QVBoxLayout *column)
     for (const Task &task : tasks) {
         const QString id = QString::fromLatin1(task.id);
 
-        auto *tile = new Card(QStringLiteral("WelcomeTile"), [this, id] {
-            if (id == QLatin1String("open"))
-                Q_EMIT openRequested();
-            else
-                Q_EMIT toolRequested(id);
-        }, section);
+        auto *tile = new Card(
+            QStringLiteral("WelcomeTile"),
+            [this, id] {
+                if (id == QLatin1String("open"))
+                    Q_EMIT openRequested();
+                else
+                    Q_EMIT toolRequested(id);
+            },
+            section, tr(task.title));
         tile->setToolTip(tr(task.blurb));
 
         auto *inner = new QVBoxLayout(tile);
@@ -387,11 +430,19 @@ QWidget *WelcomeView::buildRecentSection()
     m_filter->setMinimumWidth(120);
     m_filter->setMaximumWidth(220);
     m_filter->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
-    m_filter->addAction(icon(QStringLiteral("search")), QLineEdit::LeadingPosition);
-    connect(m_filter, &QLineEdit::textChanged, this, [this] { rebuildRecentRows(); });
+    m_filterIcon = m_filter->addAction(icon(QStringLiteral("search")), QLineEdit::LeadingPosition);
+    m_filter->setAccessibleName(tr("Filter recent documents"));
+    // Rebuilding every row (and stat-ing every file) per keystroke is wasteful;
+    // a short debounce keeps typing smooth.
+    m_filterTimer = new QTimer(this);
+    m_filterTimer->setSingleShot(true);
+    m_filterTimer->setInterval(120);
+    connect(m_filterTimer, &QTimer::timeout, this, &WelcomeView::rebuildRecentRows);
+    connect(m_filter, &QLineEdit::textChanged, this, [this] { m_filterTimer->start(); });
     header->addWidget(m_filter);
 
     auto *clear = new QPushButton(tr("Clear list"), section);
+    m_clearButton = clear;
     clear->setProperty("flat", true);
     connect(clear, &QPushButton::clicked, this, &WelcomeView::clearRecentRequested);
     header->addWidget(clear);
@@ -458,7 +509,8 @@ void WelcomeView::rebuildRecentRows()
         if (!info.exists())
             continue;
         ++existing;
-        if (!needle.isEmpty() && !info.fileName().contains(needle, Qt::CaseInsensitive))
+        if (!needle.isEmpty() && !info.fileName().contains(needle, Qt::CaseInsensitive)
+            && !path.contains(needle, Qt::CaseInsensitive))
             continue;
         if (shown.size() < recentLimit)
             shown.append(path);
@@ -466,12 +518,17 @@ void WelcomeView::rebuildRecentRows()
 
     m_dropZone->setVisible(existing == 0);
     m_recentRows->setVisible(!shown.isEmpty());
+    if (m_clearButton)
+        m_clearButton->setEnabled(existing > 0);
+    if (m_filter)
+        m_filter->setEnabled(existing > 0);
 
     for (const QString &path : shown) {
         const QFileInfo info(path);
 
         auto *row = new Card(QStringLiteral("WelcomeCard"),
-                             [this, path] { Q_EMIT fileRequested(path); }, m_recentRows);
+                             [this, path] { Q_EMIT fileRequested(path); }, m_recentRows,
+                             tr("Open %1").arg(info.fileName()));
         row->setToolTip(path);
 
         auto *grid = new QGridLayout(row);
@@ -479,10 +536,13 @@ void WelcomeView::rebuildRecentRows()
         grid->setHorizontalSpacing(12);
         grid->setVerticalSpacing(1);
         grid->addWidget(makeGlyph(QStringLiteral("file-pdf"), Ink::Accent, 22, row), 0, 0, 2, 1);
-        grid->addWidget(makeLabel(info.fileName(), TextRole::Body, Ink::Text, row), 0, 1);
+        auto *name = makeLabel(info.fileName(), TextRole::Body, Ink::Text, row);
+        name->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        grid->addWidget(name, 0, 1);
 
         auto *where = makeLabel(info.absolutePath(), TextRole::Caption, Ink::Muted, row);
         where->setMinimumWidth(0);
+        where->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         grid->addWidget(where, 1, 1);
         grid->setColumnStretch(1, 1);
 
@@ -518,6 +578,8 @@ void WelcomeView::rebuildRecentRows()
 
     if (existing == 0)
         m_recentSummary->clear();
+    else if (shown.isEmpty())
+        m_recentSummary->setText(tr("No recent documents match “%1”.").arg(needle));
     else if (shown.size() < existing)
         m_recentSummary->setText(tr("Showing %1 of %2 documents").arg(shown.size()).arg(existing));
     else if (existing == 1)
@@ -551,6 +613,8 @@ void WelcomeView::tintHeaderButtons()
 void WelcomeView::retint()
 {
     tintHeaderButtons();
+    if (m_filterIcon)
+        m_filterIcon->setIcon(icon(QStringLiteral("search")));
 
     for (QLabel *label : findChildren<QLabel *>()) {
         const QVariant ink = label->property(inkProperty);

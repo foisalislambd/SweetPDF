@@ -293,6 +293,14 @@ void MainWindow::createActions()
                                QKeySequence::Redo);
     undo->setEnabled(false);
     redo->setEnabled(false);
+    connect(undo, &QAction::triggered, this, [this] {
+        if (auto *session = currentSession())
+            session->undoStack()->undo();
+    });
+    connect(redo, &QAction::triggered, this, [this] {
+        if (auto *session = currentSession())
+            session->undoStack()->redo();
+    });
 
     // Pointer and markup tools
     auto *toolGroup = new QActionGroup(this);
@@ -611,6 +619,8 @@ void MainWindow::createActions()
           core::PageLayout::Continuous },
         { "layoutTwoPage", tr("Two Pages"), QStringLiteral("two-page"),
           core::PageLayout::TwoPage },
+        { "layoutTwoContinuous", tr("Two Pages Continuous"), QStringLiteral("two-page"),
+          core::PageLayout::TwoPageContinuous },
     };
     for (const auto &definition : layouts) {
         QAction *entry = makeAction(QString::fromLatin1(definition.id), definition.text,
@@ -732,6 +742,36 @@ void MainWindow::createActions()
     presentKey(QKeySequence(Qt::Key_PageUp), -1);
     presentKey(QKeySequence(Qt::Key_Escape), 0);
 
+    connect(makeAction(QStringLiteral("reopenClosed"), tr("Reopen Closed Document"),
+                       QStringLiteral("recent"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_T)),
+            &QAction::triggered, this, &MainWindow::reopenClosedTab);
+    connect(makeAction(QStringLiteral("commandPalette"), tr("Command Palette"),
+                       QStringLiteral("search"), QKeySequence(Qt::CTRL | Qt::Key_K)),
+            &QAction::triggered, this, &MainWindow::showCommandPalette);
+    connect(makeAction(QStringLiteral("shortcuts"), tr("Keyboard Shortcuts"),
+                       QStringLiteral("keyboard")),
+            &QAction::triggered, this, &MainWindow::showShortcuts);
+    addDocumentAction(QStringLiteral("bookmarkPage"), tr("Bookmark This Page"),
+                      QStringLiteral("bookmark"), QKeySequence(Qt::CTRL | Qt::Key_D),
+                      [this] { bookmarkCurrentPage(); });
+    addDocumentAction(QStringLiteral("zoomSelection"), tr("Zoom to Selection"),
+                      QStringLiteral("zoom-area"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Z),
+                      [this] {
+                          if (PageView *view = currentView())
+                              view->zoomToSelection();
+                      });
+    const auto cycleTab = [this](int delta) {
+        const int count = m_tabs ? m_tabs->count() : 0;
+        if (count > 1)
+            m_tabs->setCurrentIndex((m_tabs->currentIndex() + delta + count) % count);
+    };
+    connect(makeAction(QStringLiteral("nextTab"), tr("Next Tab"), QString(),
+                       QKeySequence(Qt::CTRL | Qt::Key_Tab)),
+            &QAction::triggered, this, [cycleTab] { cycleTab(1); });
+    connect(makeAction(QStringLiteral("previousTab"), tr("Previous Tab"), QString(),
+                       QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Tab)),
+            &QAction::triggered, this, [cycleTab] { cycleTab(-1); });
+
     // Short captions for the ribbon cells. Menus and tooltips keep the full text;
     // long names like "Rotate Page Left" are hard to scan under an icon.
     const auto shortCaption = [this](const QString &id, const QString &caption) {
@@ -762,6 +802,9 @@ void MainWindow::createActions()
     shortCaption(QStringLiteral("layoutSingle"), tr("Single"));
     shortCaption(QStringLiteral("layoutContinuous"), tr("Scroll"));
     shortCaption(QStringLiteral("layoutTwoPage"), tr("Two"));
+    shortCaption(QStringLiteral("layoutTwoContinuous"), tr("Two Scroll"));
+    shortCaption(QStringLiteral("bookmarkPage"), tr("Bookmark"));
+    shortCaption(QStringLiteral("zoomSelection"), tr("Zoom Sel."));
     shortCaption(QStringLiteral("fitPage"), tr("Page"));
     shortCaption(QStringLiteral("fitWidth"), tr("Width"));
     shortCaption(QStringLiteral("toggleSidebar"), tr("Nav"));
@@ -827,6 +870,7 @@ void MainWindow::createAppMenu()
     file->addSeparator();
     file->addAction(action(QStringLiteral("print")));
     file->addSeparator();
+    file->addAction(action(QStringLiteral("reopenClosed")));
     file->addAction(action(QStringLiteral("close")));
     file->addAction(action(QStringLiteral("quit")));
 
@@ -851,6 +895,7 @@ void MainWindow::createAppMenu()
     edit->addAction(action(QStringLiteral("manageLinks")));
     edit->addAction(action(QStringLiteral("replaceAll")));
     edit->addSeparator();
+    edit->addAction(action(QStringLiteral("commandPalette")));
     edit->addAction(action(QStringLiteral("settings")));
 
     QMenu *view = m_appMenu->addMenu(tr("&View"));
@@ -864,6 +909,7 @@ void MainWindow::createAppMenu()
     view->addAction(action(QStringLiteral("layoutSingle")));
     view->addAction(action(QStringLiteral("layoutContinuous")));
     view->addAction(action(QStringLiteral("layoutTwoPage")));
+    view->addAction(action(QStringLiteral("layoutTwoContinuous")));
     view->addSeparator();
     view->addAction(action(QStringLiteral("rotateLeft")));
     view->addAction(action(QStringLiteral("rotateRight")));
@@ -929,6 +975,7 @@ void MainWindow::createAppMenu()
                               "AGPL-3.0.</p>")
                                .arg(QApplication::applicationVersion()));
     });
+    help->addAction(action(QStringLiteral("shortcuts")));
     connect(help->addAction(tr("About Qt")), &QAction::triggered, qApp, &QApplication::aboutQt);
 
     auto *menuButton = new QToolButton(m_ribbon);
@@ -1072,10 +1119,13 @@ void MainWindow::createRibbon()
     zoomGroup->addAction(action(QStringLiteral("goToPage")));
     zoomGroup->addAction(action(QStringLiteral("presentation")));
     zoomGroup->addAction(action(QStringLiteral("copyPageImage")));
+    zoomGroup->addAction(action(QStringLiteral("zoomSelection")));
     RibbonGroup *layoutGroup = viewPage->addGroup(tr("Layout"));
     layoutGroup->addAction(action(QStringLiteral("layoutSingle")));
     layoutGroup->addAction(action(QStringLiteral("layoutContinuous")));
     layoutGroup->addAction(action(QStringLiteral("layoutTwoPage")));
+    layoutGroup->addAction(action(QStringLiteral("layoutTwoContinuous")));
+    layoutGroup->addAction(action(QStringLiteral("bookmarkPage")));
     RibbonGroup *panelGroup = viewPage->addGroup(tr("Panels"));
     panelGroup->addAction(action(QStringLiteral("toggleSidebar")));
     panelGroup->addAction(action(QStringLiteral("toggleProperties")));
@@ -1219,6 +1269,42 @@ void MainWindow::createCentralArea()
     connect(m_tabs, &QTabWidget::currentChanged, this,
             [this](int) { updateForCurrentDocument(); });
     connect(m_tabs, &QTabWidget::tabCloseRequested, this, &MainWindow::closeTab);
+    m_tabs->tabBar()->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_tabs->tabBar(), &QWidget::customContextMenuRequested, this,
+            [this](const QPoint &at) {
+                const int index = m_tabs->tabBar()->tabAt(at);
+                if (index < 0)
+                    return;
+                PageView *view = viewAt(index);
+                QMenu menu(this);
+                connect(menu.addAction(tr("Close")), &QAction::triggered, this,
+                        [this, index] { closeTab(index); });
+                connect(menu.addAction(tr("Close other tabs")), &QAction::triggered, this,
+                        [this, index] {
+                            for (int tab = m_tabs->count() - 1; tab >= 0; --tab) {
+                                if (tab != index)
+                                    closeTab(tab);
+                            }
+                        });
+                connect(menu.addAction(tr("Close tabs to the right")), &QAction::triggered,
+                        this, [this, index] {
+                            for (int tab = m_tabs->count() - 1; tab > index; --tab)
+                                closeTab(tab);
+                        });
+                menu.addSeparator();
+                const QString path = view ? view->session()->filePath() : QString();
+                QAction *copyPath = menu.addAction(tr("Copy file path"));
+                copyPath->setEnabled(!path.isEmpty());
+                connect(copyPath, &QAction::triggered, this,
+                        [path] { QApplication::clipboard()->setText(path); });
+                QAction *reveal = menu.addAction(tr("Show in folder"));
+                reveal->setEnabled(!path.isEmpty());
+                connect(reveal, &QAction::triggered, this, [path] {
+                    QDesktopServices::openUrl(
+                        QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
+                });
+                menu.exec(m_tabs->tabBar()->mapToGlobal(at));
+            });
     connect(m_sidebar, &Sidebar::annotationActivated, this, [this](int pageIndex, int objectNumber) {
         if (PageView *view = currentView())
             view->revealAnnotation(pageIndex, objectNumber);
@@ -1279,14 +1365,27 @@ void MainWindow::createStatusBar()
     m_pageField->setAlignment(Qt::AlignCenter);
     m_pageField->setPlaceholderText(QStringLiteral("–"));
     m_pageField->setToolTip(tr("Go to page"));
+    m_pageField->setAccessibleName(tr("Current page"));
     connect(m_pageField, &QLineEdit::returnPressed, this, [this] {
         core::DocumentSession *session = currentSession();
         if (!session)
             return;
         bool ok = false;
-        const int page = m_pageField->text().toInt(&ok);
-        if (ok)
+        const QString text = m_pageField->text().trimmed();
+        const int page = text.toInt(&ok);
+        if (ok) {
             session->setCurrentPage(page - 1);
+        } else if (session->document()) {
+            // Page labels (i, ii, A-3…) are what the reader sees printed, so
+            // accept them here too.
+            for (int index = 0; index < session->pageCount(); ++index) {
+                if (session->document()->pageLabel(index).compare(text, Qt::CaseInsensitive)
+                    == 0) {
+                    session->setCurrentPage(index);
+                    break;
+                }
+            }
+        }
         updateForCurrentDocument();
     });
     bar->addWidget(m_pageField);
@@ -1306,6 +1405,7 @@ void MainWindow::createStatusBar()
     m_zoomSlider->setFixedWidth(132);
     m_zoomSlider->setValue(zoomToSlider(1.0));
     m_zoomSlider->setToolTip(tr("Zoom"));
+    m_zoomSlider->setAccessibleName(tr("Zoom"));
     connect(m_zoomSlider, &QSlider::valueChanged, this, [this](int value) {
         if (PageView *view = currentView())
             view->zoomTo(sliderToZoom(value));
@@ -1365,9 +1465,12 @@ core::DocumentSession *MainWindow::currentSession() const
 int MainWindow::tabForPath(const QString &path) const
 {
     const QString canonical = QFileInfo(path).canonicalFilePath();
+    if (canonical.isEmpty())
+        return -1;
     for (int index = 0; index < m_tabs->count(); ++index) {
         if (PageView *view = viewAt(index)) {
-            if (QFileInfo(view->session()->filePath()).canonicalFilePath() == canonical)
+            const QString other = QFileInfo(view->session()->filePath()).canonicalFilePath();
+            if (!other.isEmpty() && other == canonical)
                 return index;
         }
     }
@@ -1386,24 +1489,35 @@ bool MainWindow::openFile(const QString &path)
 
     auto *session = new core::DocumentSession(this);
 
-    QString password;
-    if (core::PdfDocument::needsPassword(path)) {
-        bool accepted = false;
-        password = QInputDialog::getText(this, tr("Password required"),
-                                        tr("Enter the password for %1:")
-                                            .arg(QFileInfo(path).fileName()),
-                                        QLineEdit::Password, QString(), &accepted);
-        if (!accepted) {
-            session->deleteLater();
-            return false;
-        }
-    }
-
+    // A wrong password is the common failure here, so let the reader retry
+    // instead of failing the open outright.
     QString error;
-    if (!session->load(path, password, &error)) {
+    bool loaded = false;
+    for (int attempt = 0; attempt < 3 && !loaded; ++attempt) {
+        QString password;
+        if (core::PdfDocument::needsPassword(path)) {
+            bool accepted = false;
+            password = QInputDialog::getText(
+                this, tr("Password required"),
+                attempt == 0
+                    ? tr("Enter the password for %1:").arg(QFileInfo(path).fileName())
+                    : tr("That password did not work. Try again for %1:")
+                          .arg(QFileInfo(path).fileName()),
+                QLineEdit::Password, QString(), &accepted);
+            if (!accepted)
+                break;
+        }
+        loaded = session->load(path, password, &error);
+        if (!core::PdfDocument::needsPassword(path))
+            break;
+    }
+    if (!loaded) {
         session->deleteLater();
-        QMessageBox::warning(this, tr("Could not open the document"),
-                             tr("%1\n\n%2").arg(QFileInfo(path).fileName(), error));
+        if (!error.isEmpty())
+            QMessageBox::warning(this, tr("Could not open the document"),
+                                 tr("%1
+
+%2").arg(QFileInfo(path).fileName(), error));
         return false;
     }
 
@@ -1469,6 +1583,7 @@ void MainWindow::finishOpening(core::DocumentSession *session, const QString &pa
     closeButton->setAutoRaise(true);
     closeButton->setFocusPolicy(Qt::NoFocus);
     closeButton->setToolTip(tr("Close document"));
+    closeButton->setAccessibleName(tr("Close %1").arg(session->displayName()));
     connect(closeButton, &QToolButton::clicked, this,
             [this, page] { closeTab(m_tabs->indexOf(page)); });
     connect(&Theme::instance(), &Theme::changed, closeButton,
@@ -1530,10 +1645,13 @@ void MainWindow::newDocument()
     paper->addItem(tr("Letter"), QSizeF(612, 792));
     paper->addItem(tr("Legal"), QSizeF(612, 1008));
     paper->addItem(tr("A3"), QSizeF(841.89, 1190.55));
+    paper->addItem(tr("A5"), QSizeF(419.53, 595.28));
+    auto *landscape = new QCheckBox(tr("Landscape"), &dialog);
     auto *countBox = new QSpinBox(&dialog);
     countBox->setRange(1, 200);
     countBox->setValue(1);
     form->addRow(tr("Size"), paper);
+    form->addRow(QString(), landscape);
     form->addRow(tr("Pages"), countBox);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel | QDialogButtonBox::Ok, &dialog);
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
@@ -1544,7 +1662,9 @@ void MainWindow::newDocument()
     if (dialog.exec() != QDialog::Accepted)
         return;
 
-    const QSizeF size = paper->currentData().toSizeF();
+    QSizeF size = paper->currentData().toSizeF();
+    if (landscape->isChecked())
+        size.transpose();
     const int count = countBox->value();
     std::shared_ptr<core::PdfDocument> document;
     try {
@@ -1783,9 +1903,17 @@ void MainWindow::showDocumentStats()
         auto page = session->document()->page(index);
         if (!page || !page->textLayer())
             continue;
-        words += page->textLayer()->plainText().split(QRegularExpression(QStringLiteral("\\s+")),
-                                                      Qt::SkipEmptyParts)
-                     .size();
+        // Count in place: splitting every page into a word list (with a fresh
+        // regex per page) froze the window on long documents.
+        bool inWord = false;
+        for (const QChar ch : page->textLayer()->plainText()) {
+            if (ch.isSpace())
+                inWord = false;
+            else if (!inWord) {
+                inWord = true;
+                ++words;
+            }
+        }
     }
     int comments = 0;
     if (session->document()->isPdf()) {
@@ -1854,16 +1982,68 @@ void MainWindow::revealDocument()
         reportError(tr("Could not open the folder"), folder);
 }
 
+bool MainWindow::saveTab(int index)
+{
+    PageView *view = viewAt(index);
+    if (!view)
+        return false;
+    const int previous = m_tabs->currentIndex();
+    m_tabs->setCurrentIndex(index);
+    const bool saved = saveDocument();
+    if (previous >= 0 && previous != index && previous < m_tabs->count())
+        m_tabs->setCurrentIndex(previous);
+    return saved;
+}
+
+bool MainWindow::confirmCloseTab(int index)
+{
+    PageView *view = viewAt(index);
+    if (!view || !view->session()->isModified())
+        return true;
+
+    const auto choice = QMessageBox::question(
+        this, tr("Unsaved changes"),
+        tr("Save changes to %1 before closing?").arg(view->session()->displayName()),
+        QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save);
+    if (choice == QMessageBox::Cancel)
+        return false;
+    if (choice == QMessageBox::Save)
+        return saveTab(index);
+    return true;
+}
+
 void MainWindow::closeTab(int index)
 {
     QWidget *page = m_tabs->widget(index);
-    if (!page)
+    if (!page || !confirmCloseTab(index))
         return;
+
+    if (PageView *view = viewAt(index)) {
+        const QString path = view->session()->filePath();
+        if (!path.isEmpty()) {
+            m_closedPaths.removeAll(path);
+            m_closedPaths.append(path);
+            while (m_closedPaths.size() > 10)
+                m_closedPaths.removeFirst();
+        }
+    }
+    if (m_presenting && m_tabs->count() <= 1)
+        setPresentation(false);
 
     m_tabs->removeTab(index);
     page->deleteLater();
     showWelcomeIfEmpty();
     updateForCurrentDocument();
+}
+
+void MainWindow::reopenClosedTab()
+{
+    while (!m_closedPaths.isEmpty()) {
+        const QString path = m_closedPaths.takeLast();
+        if (QFileInfo::exists(path) && openFile(path))
+            return;
+    }
+    report(tr("No closed document to reopen."));
 }
 
 void MainWindow::closeCurrentDocument()
@@ -2065,21 +2245,48 @@ void MainWindow::connectSessionSignals()
     auto *session = currentSession();
     if (!session)
         return;
+    // UniqueConnection cannot dedupe lambdas, so remember who is wired up.
+    if (m_connectedSessions.contains(session)) {
+        syncToolActions();
+        return;
+    }
+    m_connectedSessions.insert(session);
+    connect(session, &QObject::destroyed, this,
+            [this, session] { m_connectedSessions.remove(session); });
 
+    // Connections accumulate per session, so every handler must check it is
+    // still the current one. Without the guard, Undo fired on every tab that
+    // had ever been current, undoing edits in background documents.
     connect(session, &core::DocumentSession::currentPageChanged, this,
-            &MainWindow::updateForCurrentDocument, Qt::UniqueConnection);
+            [this, session] {
+                if (session == currentSession())
+                    updateForCurrentDocument();
+            });
     connect(session, &core::DocumentSession::zoomChanged, this,
-            &MainWindow::updateForCurrentDocument, Qt::UniqueConnection);
-    connect(session, &core::DocumentSession::toolChanged, this, &MainWindow::syncToolActions,
-            Qt::UniqueConnection);
-    connect(session->undoStack(), &QUndoStack::canUndoChanged,
-            action(QStringLiteral("undo")), &QAction::setEnabled, Qt::UniqueConnection);
-    connect(session->undoStack(), &QUndoStack::canRedoChanged,
-            action(QStringLiteral("redo")), &QAction::setEnabled, Qt::UniqueConnection);
-    connect(action(QStringLiteral("undo")), &QAction::triggered, session->undoStack(),
-            &QUndoStack::undo, Qt::UniqueConnection);
-    connect(action(QStringLiteral("redo")), &QAction::triggered, session->undoStack(),
-            &QUndoStack::redo, Qt::UniqueConnection);
+            [this, session] {
+                if (session == currentSession())
+                    updateForCurrentDocument();
+            });
+    connect(session, &core::DocumentSession::toolChanged, this,
+            [this, session] {
+                if (session == currentSession())
+                    syncToolActions();
+            });
+    connect(session, &core::DocumentSession::layoutChanged, this,
+            [this, session] {
+                if (session == currentSession())
+                    updateForCurrentDocument();
+            });
+    connect(session->undoStack(), &QUndoStack::canUndoChanged, this,
+            [this, session](bool can) {
+                if (session == currentSession())
+                    action(QStringLiteral("undo"))->setEnabled(can);
+            });
+    connect(session->undoStack(), &QUndoStack::canRedoChanged, this,
+            [this, session](bool can) {
+                if (session == currentSession())
+                    action(QStringLiteral("redo"))->setEnabled(can);
+            });
 
     syncToolActions();
 }
@@ -2094,9 +2301,14 @@ void MainWindow::updateForCurrentDocument()
     action(QStringLiteral("batch"))->setEnabled(true);
     action(QStringLiteral("importOffice"))->setEnabled(true);
 
-    m_sidebar->setSession(session);
-    m_properties->setSession(session);
-    m_toolOptions->setSession(session);
+    // Pointing the panels at the same session again rebuilds them; this runs
+    // on every zoom and page tick, so only do it on an actual tab change.
+    if (m_panelSession != session) {
+        m_panelSession = session;
+        m_sidebar->setSession(session);
+        m_properties->setSession(session);
+        m_toolOptions->setSession(session);
+    }
 
     if (!hasDocument) {
         m_pageField->clear();
@@ -2126,6 +2338,26 @@ void MainWindow::updateForCurrentDocument()
         const QSignalBlocker nightBlock(night);
         night->setChecked(session->nightMode());
     }
+    // Layout is per document; the ribbon check must follow the active tab and
+    // the floating toolbar's cycle button.
+    const char *layoutId = "layoutContinuous";
+    switch (session->layout()) {
+    case core::PageLayout::SinglePage:
+        layoutId = "layoutSingle";
+        break;
+    case core::PageLayout::TwoPage:
+        layoutId = "layoutTwoPage";
+        break;
+    case core::PageLayout::TwoPageContinuous:
+        layoutId = "layoutTwoContinuous";
+        break;
+    case core::PageLayout::Continuous:
+        break;
+    }
+    if (QAction *layout = action(QString::fromLatin1(layoutId))) {
+        const QSignalBlocker layoutBlock(layout);
+        layout->setChecked(true);
+    }
     updateWindowTitleFromSession();
 }
 
@@ -2151,7 +2383,8 @@ void MainWindow::report(const QString &message)
 
 void MainWindow::reportError(const QString &title, const QString &details)
 {
-    QMessageBox::warning(this, title, details);
+    QMessageBox::warning(this, title,
+                         details.trimmed().isEmpty() ? tr("Something went wrong.") : details);
 }
 
 bool MainWindow::requireEditableDocument(bool needsAssembly)
@@ -2190,7 +2423,9 @@ QString MainWindow::suggestedPath(const QString &suffix, const QString &extensio
         return {};
 
     const QFileInfo info(session->filePath());
-    const QString directory = info.absolutePath().isEmpty()
+    // QFileInfo("").absolutePath() is ".", which would suggest the working
+    // directory for an untitled document instead of Documents.
+    const QString directory = session->filePath().isEmpty()
         ? QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation)
         : info.absolutePath();
     const QString base = info.completeBaseName().isEmpty() ? tr("Untitled")
@@ -2213,8 +2448,9 @@ void MainWindow::runWithProgress(
     const auto reporter = [&progress](int done, int total) {
         progress.setMaximum(qMax(1, total));
         progress.setValue(qBound(0, done, total));
-        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents
-                                       | QEventLoop::AllEvents);
+        // Exclude user input: AllEvents here let the reader close the tab (and
+        // delete the session) underneath a running export.
+        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
         return !progress.wasCanceled();
     };
 
@@ -2275,6 +2511,13 @@ bool MainWindow::saveDocumentAs(bool asCopy)
         tr("PDF documents (*.pdf)"));
     if (path.isEmpty())
         return false;
+    // Writing over a document that is open in another tab would corrupt that
+    // tab's view of its own file.
+    if (const int other = tabForPath(path); other >= 0 && other != m_tabs->currentIndex()) {
+        reportError(tr("Could not save"),
+                    tr("That file is open in another tab. Close it there first."));
+        return false;
+    }
 
     core::SaveOptions options;
     options.garbageCollect = true;
@@ -2357,6 +2600,8 @@ void MainWindow::printDocument()
                         }
 
                         const int sheets = (order.size() + perSheet - 1) / perSheet;
+                        const int copies = qMax(1, printer.copyCount());
+                        for (int copy = 0; copy < copies; ++copy)
                         for (int sheet = 0; sheet < sheets; ++sheet) {
                             if (!progress(sheet, sheets)) {
                                 painter.end();
@@ -2375,7 +2620,12 @@ void MainWindow::printDocument()
                                 if (!page)
                                     continue;
                                 const QSizeF pageSize = page->sizePoints();
-                                const qreal scale = qMin(cellW / pageSize.width(), cellH / pageSize.height());
+                                // Cap at ~300 dpi: a HighResolution printer
+                                // reports thousands of device pixels and an
+                                // uncapped render is hundreds of megabytes.
+                                const qreal scale = qMin(
+                                    qMin(cellW / pageSize.width(), cellH / pageSize.height()),
+                                    300.0 / 72.0);
                                 const QImage image = page->render(scale);
                                 if (image.isNull())
                                     continue;
@@ -2383,12 +2633,14 @@ void MainWindow::printDocument()
                                 const int row = slot / columns;
                                 const QRectF cell(target.left() + column * cellW, target.top() + row * cellH,
                                                   cellW, cellH);
-                                const QRectF where(cell.left() + (cell.width() - image.width()) / 2.0,
-                                                   cell.top() + (cell.height() - image.height()) / 2.0,
-                                                   image.width(), image.height());
+                                const QSizeF fitted = QSizeF(image.size())
+                                    .scaled(cell.size(), Qt::KeepAspectRatio);
+                                const QRectF where(cell.left() + (cell.width() - fitted.width()) / 2.0,
+                                                   cell.top() + (cell.height() - fitted.height()) / 2.0,
+                                                   fitted.width(), fitted.height());
                                 painter.drawImage(where, image);
                             }
-                            if (sheet + 1 < sheets)
+                            if (sheet + 1 < sheets || copy + 1 < copies)
                                 printer.newPage();
                         }
 
@@ -2465,6 +2717,10 @@ void MainWindow::exportHtml()
     auto *session = currentSession();
     if (!session || !session->isLoaded())
         return;
+    if (!session->document()->permissions().copy) {
+        reportError(tr("Not permitted"), tr("This document does not allow copying text."));
+        return;
+    }
 
     const QString path = QFileDialog::getSaveFileName(this, tr("Export HTML"),
                                                       suggestedPath(QString(),
@@ -2624,7 +2880,7 @@ void MainWindow::copyPageImage()
 
 void MainWindow::setPresentation(bool on)
 {
-    if (!currentSession() || !currentSession()->isLoaded())
+    if (on && (!currentSession() || !currentSession()->isLoaded()))
         return;
     if (on == m_presenting)
         return;
@@ -2632,7 +2888,21 @@ void MainWindow::setPresentation(bool on)
     for (QAction *key : m_presentKeys)
         key->setEnabled(on);
 
+    // The tab bar and the floating viewer toolbar are chrome too; leaving them
+    // up made "presentation" a fullscreen window with furniture.
+    m_tabs->tabBar()->setVisible(!on);
+    for (int index = 0; index < m_tabs->count(); ++index) {
+        if (PageView *view = viewAt(index)) {
+            if (auto *toolbar = view->viewport()->findChild<ViewerToolbar *>())
+                toolbar->setVisible(!on);
+            if (FindBar *bar = m_tabs->widget(index)->findChild<FindBar *>(); bar && on)
+                bar->dismiss();
+        }
+    }
+
     if (on) {
+        m_wasFullScreen = windowState().testFlag(Qt::WindowFullScreen);
+        m_zoomModeBeforePresent = int(currentSession()->zoomMode());
         if (m_ribbon)
             m_ribbon->hide();
         if (m_sidebar)
@@ -2640,19 +2910,25 @@ void MainWindow::setPresentation(bool on)
         if (m_inspector)
             m_inspector->hide();
         statusBar()->hide();
+        currentSession()->setLayout(core::PageLayout::SinglePage);
         currentSession()->setZoomMode(core::ZoomMode::FitPage);
         setWindowState(windowState() | Qt::WindowFullScreen);
         report(tr("Presentation. Arrow keys turn the page. Esc leaves."));
         return;
     }
 
-    setWindowState(windowState() & ~Qt::WindowFullScreen);
+    if (!m_wasFullScreen)
+        setWindowState(windowState() & ~Qt::WindowFullScreen);
     if (QAction *fullScreen = action(QStringLiteral("fullScreen"))) {
         const QSignalBlocker blocker(fullScreen);
-        fullScreen->setChecked(false);
+        fullScreen->setChecked(m_wasFullScreen);
     }
+    if (auto *session = currentSession(); session && m_zoomModeBeforePresent >= 0)
+        session->setZoomMode(static_cast<core::ZoomMode>(m_zoomModeBeforePresent));
+    m_zoomModeBeforePresent = -1;
     showWelcomeIfEmpty();
     applyLayoutMode(true);
+    updateInspectorVisibility();
 }
 
 void MainWindow::duplicateSelection()
@@ -2890,6 +3166,15 @@ void MainWindow::attachFile()
         reportError(tr("Could not read the file"), file.errorString());
         return;
     }
+    if (file.size() > 100LL * 1024 * 1024) {
+        const auto choice = QMessageBox::question(
+            this, tr("Attach a file"),
+            tr("%1 is %2. Attaching it will make the PDF that much larger. Continue?")
+                .arg(QFileInfo(path).fileName(), QLocale().formattedDataSize(file.size())),
+            QMessageBox::Cancel | QMessageBox::Yes, QMessageBox::Cancel);
+        if (choice != QMessageBox::Yes)
+            return;
+    }
     const QByteArray bytes = file.readAll();
     const QString mime = QMimeDatabase().mimeTypeForFile(path).name();
     if (!session->addEmbeddedFile(QFileInfo(path).fileName(), bytes, mime)) {
@@ -3098,7 +3383,25 @@ void MainWindow::splitDocument()
     if (directory.isEmpty())
         return;
 
-    const QString base = QFileInfo(session->filePath()).completeBaseName();
+    QString base = QFileInfo(session->filePath()).completeBaseName();
+    if (base.isEmpty())
+        base = tr("Untitled");
+    // Parts are written without a save dialog per file, so warn once if any
+    // of them would replace an existing file.
+    for (int part = 1; part <= parts.size(); ++part) {
+        const QString candidate = QDir(directory).filePath(
+            QStringLiteral("%1-%2.pdf").arg(base).arg(part, 3, 10, QLatin1Char('0')));
+        if (QFileInfo::exists(candidate)) {
+            const auto choice = QMessageBox::question(
+                this, tr("Split document"),
+                tr("Some part files already exist in %1 and will be replaced. Continue?")
+                    .arg(directory),
+                QMessageBox::Cancel | QMessageBox::Yes, QMessageBox::Cancel);
+            if (choice != QMessageBox::Yes)
+                return;
+            break;
+        }
+    }
 
     runWithProgress(tr("Splitting %1…").arg(session->displayName()),
                     [&](const std::function<bool(int, int)> &progress) {
@@ -3214,8 +3517,9 @@ void MainWindow::replaceAllText()
         },
         &error);
     if (!cleared) {
+        // No undo here: the failed edit pushed nothing, so undo() would revert
+        // the reader's previous, unrelated command.
         session->undoStack()->endMacro();
-        session->undoStack()->undo();
         reportError(tr("Could not replace the text"), error);
         return;
     }
@@ -3550,6 +3854,15 @@ void MainWindow::alignAnnotations()
         return;
 
     const int which = mode->currentData().toInt();
+    if (which != 6) {
+        for (const core::Annotation &annotation : group) {
+            if (annotation.pageIndex != group.first().pageIndex) {
+                report(tr("Align works within one page. Select items on the same page, "
+                          "or use Centre on the page."));
+                return;
+            }
+        }
+    }
     qreal left = group.first().rect.left();
     qreal right = group.first().rect.right();
     qreal top = group.first().rect.top();
@@ -3623,12 +3936,13 @@ void MainWindow::copySelectionAsTable()
     const QString path = QFileDialog::getSaveFileName(this, tr("Save table"), QString(),
                                                       tr("CSV (*.csv)"));
     if (!path.isEmpty()) {
-        QFile file(path);
-        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        QSaveFile file(path);
+        const QByteArray bytes = csv.toUtf8();
+        if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size()
+            || !file.commit()) {
             reportError(tr("Could not save the table"), file.errorString());
             return;
         }
-        file.write(csv.toUtf8());
     }
     report(tr("Copied the table. %1").arg(path.isEmpty() ? tr("It is on the clipboard.")
                                                           : tr("Also saved.")));
@@ -3840,6 +4154,10 @@ void MainWindow::exportOffice(const QString &kind)
     auto *session = currentSession();
     if (!session || !session->isLoaded())
         return;
+    if (!session->document()->permissions().copy) {
+        reportError(tr("Not permitted"), tr("This document does not allow copying text."));
+        return;
+    }
 
     QString filter = tr("Word (*.docx)");
     QString suffix = QStringLiteral("docx");
@@ -3928,9 +4246,21 @@ void MainWindow::manageLinks()
                                                   QLineEdit::Normal, item->text(), &accepted);
         if (!accepted || uri.trimmed().isEmpty())
             return;
+        QString uriText = uri.trimmed();
+        if (!uriText.contains(QStringLiteral("://"))
+            && !uriText.startsWith(QStringLiteral("mailto:"), Qt::CaseInsensitive)
+            && !uriText.startsWith(QLatin1Char('#')))
+            uriText = QStringLiteral("https://") + uriText;
         const QRectF rect = item->data(Qt::UserRole).toRectF();
-        if (session->removeLinkAt(pageIndex, rect.center()) && session->addLink(pageIndex, rect, uri.trimmed()))
-            item->setText(uri.trimmed());
+        // One undo step, and the old link only goes if the new one lands.
+        session->undoStack()->beginMacro(tr("Change link"));
+        const bool changed = session->removeLinkAt(pageIndex, rect.center())
+            && session->addLink(pageIndex, rect, uriText);
+        session->undoStack()->endMacro();
+        if (changed)
+            item->setText(uriText);
+        else
+            report(tr("The link could not be changed."));
     });
     dialog.exec();
 }
@@ -3982,7 +4312,10 @@ void MainWindow::addFormField()
     const bool small = fieldKind == core::forms::NewFieldKind::Checkbox
         || fieldKind == core::forms::NewFieldKind::Radio;
     const qreal height = fieldKind == core::forms::NewFieldKind::Signature ? 48 : (small ? 16 : 22);
-    const QRectF rect(72, 72, small ? 16 : 180, height);
+    // Cascade so consecutive fields do not stack exactly on top of each other.
+    const int existing = int(session->annotationsOnPage(session->currentPage()).size());
+    const qreal offset = (existing % 8) * 24.0;
+    const QRectF rect(72 + offset, 72 + offset, small ? 16 : 180, height);
     if (!session->addFormField(session->currentPage(), fieldKind, name->text().trimmed(), rect, options))
         reportError(tr("Could not add the field"), tr("The document did not accept a new field."));
     else if (fieldKind == core::forms::NewFieldKind::Radio)
@@ -4234,18 +4567,27 @@ void MainWindow::recogniseText()
     if (output.isEmpty())
         return;
 
+    bool ocrCancelled = false;
     runWithProgress(tr("Recognising text in %1…").arg(session->displayName()),
                     [&](const std::function<bool(int, int)> &progress) {
+                        const auto tracked = [&](int done, int total) {
+                            const bool keepGoing = progress(done, total);
+                            if (!keepGoing)
+                                ocrCancelled = true;
+                            return keepGoing;
+                        };
                         try {
                             core::exporter::toSearchablePdf(*session->document(), output,
                                                             dialog.language(), dialog.tessdataDir(),
-                                                            dialog.dpi(), progress);
+                                                            dialog.dpi(), tracked);
                         } catch (const std::exception &failure) {
                             reportError(tr("Could not recognise text"),
                                         QString::fromUtf8(failure.what()));
                             return true;
                         }
 
+                        if (ocrCancelled)
+                            return false;
                         const auto choice = QMessageBox::question(
                             this, tr("Text recognised"),
                             tr("A searchable copy was written to %1.\n\nOpen it now?")
@@ -4336,7 +4678,8 @@ void MainWindow::replaceSelectedImage()
     const int objectNumber = session->selectedAnnotation();
     core::Annotation target;
     if (objectNumber != 0) {
-        const QList<core::Annotation> onPage = session->annotationsOnPage(session->currentPage());
+        const QList<core::Annotation> onPage =
+            session->annotationsOnPage(session->selectedAnnotationPage());
         for (const core::Annotation &annotation : onPage) {
             if (annotation.objectNumber == objectNumber
                 && annotation.type == core::AnnotationType::Stamp) {
@@ -4364,12 +4707,17 @@ void MainWindow::replaceSelectedImage()
     }
 
     session->undoStack()->beginMacro(tr("Replace picture"));
-    session->removeAnnotation(target);
-    session->addImage(target.pageIndex, picture,
-                      core::content::fitToAspect(QSizeF(picture.size()), target.rect),
-                      tr("Replace picture"));
+    const bool removed = session->removeAnnotation(target);
+    const bool added = removed
+        && session->addImage(target.pageIndex, picture,
+                             core::content::fitToAspect(QSizeF(picture.size()), target.rect),
+                             tr("Replace picture"));
     session->undoStack()->endMacro();
-    report(tr("Picture replaced."));
+    if (added)
+        report(tr("Picture replaced."));
+    else
+        reportError(tr("Could not replace the picture"),
+                    tr("The document did not accept the new picture. Undo restores the old one."));
 }
 
 void MainWindow::addLinkToPage()
@@ -4392,6 +4740,20 @@ void MainWindow::addLinkToPage()
     bool isPageNumber = false;
     const int pageNumber = trimmed.toInt(&isPageNumber);
     QString uri = trimmed;
+    if (!isPageNumber) {
+        // "example.com/page" is what people type; without a scheme the link
+        // could never be followed.
+        if (!uri.contains(QStringLiteral("://"))
+            && !uri.startsWith(QStringLiteral("mailto:"), Qt::CaseInsensitive))
+            uri = QStringLiteral("https://") + uri;
+        const QString scheme = QUrl(uri).scheme().toLower();
+        if (scheme != QLatin1String("http") && scheme != QLatin1String("https")
+            && scheme != QLatin1String("mailto")) {
+            reportError(tr("Could not add the link"),
+                        tr("Only web and mail links can be added."));
+            return;
+        }
+    }
     if (isPageNumber) {
         const int pageIndex = qBound(0, pageNumber - 1, session->pageCount() - 1);
         uri = core::content::internalUri(*session->document(), pageIndex);
@@ -4442,7 +4804,8 @@ void MainWindow::signDocument()
 
     // On every page it goes bottom right, inside the margin, at a readable size.
     const qreal height = 46.0;
-    const qreal width = height * signature.width() / qMax(1, signature.height());
+    qreal width = height * signature.width() / qMax(1, signature.height());
+    width = qMin(width, 220.0);
     session->undoStack()->beginMacro(tr("Sign every page"));
     for (int index = 0; index < session->pageCount(); ++index) {
         const QSizeF size = session->document()->pageSizePoints(index);
@@ -4541,8 +4904,9 @@ void MainWindow::replaceSelectedTextWith(const QString &replacement, int pageInd
         &error);
 
     if (!cleared) {
+        // No undo here: the failed edit pushed nothing, so undo() would revert
+        // the reader's previous, unrelated command.
         session->undoStack()->endMacro();
-        session->undoStack()->undo();
         reportError(tr("Could not replace the text"), error);
         return;
     }
@@ -4605,7 +4969,7 @@ void MainWindow::updateInspectorVisibility()
     if (!m_inspector || !m_toolOptions || !m_properties)
         return;
 
-    if (m_tabs->count() == 0) {
+    if (m_tabs->count() == 0 || m_presenting) {
         m_inspector->setVisible(false);
         return;
     }
@@ -4690,6 +5054,122 @@ void MainWindow::syncToolActions()
     }
 }
 
+// --- Command palette, shortcuts, bookmarks ----------------------------------
+
+void MainWindow::showCommandPalette()
+{
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Command palette"));
+    dialog.resize(460, 420);
+
+    auto *filter = new QLineEdit(&dialog);
+    filter->setPlaceholderText(tr("Type a command…"));
+    filter->setClearButtonEnabled(true);
+    filter->setAccessibleName(tr("Command search"));
+    auto *list = new QListWidget(&dialog);
+    list->setAccessibleName(tr("Commands"));
+
+    QList<QAction *> commands;
+    for (QAction *entry : std::as_const(m_actions)) {
+        if (!entry->text().isEmpty() && entry->isEnabled())
+            commands.append(entry);
+    }
+    std::sort(commands.begin(), commands.end(),
+              [](QAction *a, QAction *b) { return a->text() < b->text(); });
+
+    const auto rebuild = [&] {
+        list->clear();
+        const QString needle = filter->text().trimmed();
+        for (QAction *entry : commands) {
+            QString label = entry->text();
+            label.remove(QLatin1Char('&'));
+            if (!needle.isEmpty() && !label.contains(needle, Qt::CaseInsensitive))
+                continue;
+            if (!entry->shortcut().isEmpty())
+                label += QStringLiteral("    %1").arg(
+                    entry->shortcut().toString(QKeySequence::NativeText));
+            auto *item = new QListWidgetItem(entry->icon(), label, list);
+            item->setData(Qt::UserRole, QVariant::fromValue<QAction *>(entry));
+        }
+        if (list->count() > 0)
+            list->setCurrentRow(0);
+    };
+    rebuild();
+    connect(filter, &QLineEdit::textChanged, &dialog, rebuild);
+
+    const auto runCurrent = [&] {
+        QListWidgetItem *item = list->currentItem();
+        if (!item)
+            return;
+        QAction *entry = item->data(Qt::UserRole).value<QAction *>();
+        dialog.accept();
+        if (entry && entry->isEnabled())
+            entry->trigger();
+    };
+    connect(filter, &QLineEdit::returnPressed, &dialog, runCurrent);
+    connect(list, &QListWidget::itemActivated, &dialog, runCurrent);
+
+    auto *column = new QVBoxLayout(&dialog);
+    column->addWidget(filter);
+    column->addWidget(list, 1);
+    filter->setFocus();
+    dialog.exec();
+}
+
+void MainWindow::showShortcuts()
+{
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Keyboard shortcuts"));
+    dialog.resize(460, 520);
+
+    auto *list = new QListWidget(&dialog);
+    QList<QPair<QString, QString>> rows;
+    for (QAction *entry : std::as_const(m_actions)) {
+        if (entry->text().isEmpty() || entry->shortcut().isEmpty())
+            continue;
+        QString label = entry->text();
+        label.remove(QLatin1Char('&'));
+        rows.append({ label, entry->shortcut().toString(QKeySequence::NativeText) });
+    }
+    // Fixed viewer keys that are not actions.
+    rows.append({ tr("Scroll a screenful"), tr("Space / Shift+Space") });
+    rows.append({ tr("Previous / next page"), tr("Page Up / Page Down") });
+    rows.append({ tr("First / last page"), tr("Ctrl+Home / Ctrl+End") });
+    rows.append({ tr("Zoom"), tr("Ctrl+mouse wheel") });
+    rows.append({ tr("Pan temporarily"), tr("Middle mouse drag") });
+    std::sort(rows.begin(), rows.end(),
+              [](const QPair<QString, QString> &a, const QPair<QString, QString> &b) {
+                  return a.first < b.first;
+              });
+    for (const auto &row : rows)
+        new QListWidgetItem(QStringLiteral("%1    %2").arg(row.first, row.second), list);
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    auto *column = new QVBoxLayout(&dialog);
+    column->addWidget(list, 1);
+    column->addWidget(buttons);
+    dialog.exec();
+}
+
+void MainWindow::bookmarkCurrentPage()
+{
+    auto *session = currentSession();
+    if (!session || !requireEditableDocument())
+        return;
+    bool accepted = false;
+    const QString title = QInputDialog::getText(
+        this, tr("Bookmark this page"), tr("Bookmark title:"), QLineEdit::Normal,
+        tr("Page %1").arg(session->currentPage() + 1), &accepted);
+    if (!accepted || title.trimmed().isEmpty())
+        return;
+    if (session->addBookmark(title.trimmed(), session->currentPage()))
+        report(tr("Bookmarked page %1.").arg(session->currentPage() + 1));
+    else
+        reportError(tr("Could not add the bookmark"),
+                    tr("This document does not accept bookmarks."));
+}
+
 // --- Recent files ----------------------------------------------------------
 
 QStringList MainWindow::recentFiles() const
@@ -4728,8 +5208,15 @@ void MainWindow::rebuildRecentMenu()
     }
 
     for (const QString &path : files) {
-        QAction *entry = m_recentMenu->addAction(QFileInfo(path).fileName());
+        // Same-named files from different folders must stay distinguishable,
+        // and a vanished file should say so instead of failing on click.
+        QAction *entry = m_recentMenu->addAction(
+            QFileInfo::exists(path)
+                ? QStringLiteral("%1 — %2").arg(QFileInfo(path).fileName(),
+                                                QFileInfo(path).absolutePath())
+                : tr("%1 (missing)").arg(QFileInfo(path).fileName()));
         entry->setToolTip(path);
+        entry->setEnabled(QFileInfo::exists(path));
         connect(entry, &QAction::triggered, this, [this, path] { openFile(path); });
     }
     m_recentMenu->addSeparator();
@@ -4753,14 +5240,28 @@ void MainWindow::closeEvent(QCloseEvent *event)
     }
 
     if (!unsaved.isEmpty()) {
-        const auto choice = QMessageBox::question(
-            this, tr("Unsaved changes"),
-            tr("These documents have unsaved changes:\n\n%1\n\nClose anyway?")
-                .arg(unsaved.join(QLatin1String("\n"))),
-            QMessageBox::Cancel | QMessageBox::Discard, QMessageBox::Cancel);
-        if (choice == QMessageBox::Cancel) {
+        QMessageBox box(this);
+        box.setIcon(QMessageBox::Question);
+        box.setWindowTitle(tr("Unsaved changes"));
+        box.setText(tr("These documents have unsaved changes:\n\n%1")
+                        .arg(unsaved.join(QLatin1String("\n"))));
+        QPushButton *saveAll = box.addButton(tr("Save all"), QMessageBox::AcceptRole);
+        box.addButton(QMessageBox::Discard);
+        box.addButton(QMessageBox::Cancel);
+        box.setDefaultButton(saveAll);
+        box.exec();
+        if (box.clickedButton() == box.button(QMessageBox::Cancel)) {
             event->ignore();
             return;
+        }
+        if (box.clickedButton() == saveAll) {
+            for (int index = 0; index < m_tabs->count(); ++index) {
+                PageView *view = viewAt(index);
+                if (view && view->session()->isModified() && !saveTab(index)) {
+                    event->ignore();
+                    return;
+                }
+            }
         }
     }
 
@@ -4782,17 +5283,41 @@ void MainWindow::closeEvent(QCloseEvent *event)
 
 void MainWindow::dragEnterEvent(QDragEnterEvent *event)
 {
-    if (event->mimeData()->hasUrls())
-        event->acceptProposedAction();
+    // Only offer the drop when at least one local file is a document we open;
+    // accepting everything promised a result for folders and web links too.
+    static const QStringList suffixes = { QStringLiteral("pdf"), QStringLiteral("xps"),
+                                          QStringLiteral("epub"), QStringLiteral("cbz"),
+                                          QStringLiteral("svg"), QStringLiteral("md"),
+                                          QStringLiteral("markdown"), QStringLiteral("html"),
+                                          QStringLiteral("htm"), QStringLiteral("xhtml"),
+                                          QStringLiteral("txt"), QStringLiteral("fb2") };
+    for (const QUrl &url : event->mimeData()->urls()) {
+        if (url.isLocalFile()
+            && suffixes.contains(QFileInfo(url.toLocalFile()).suffix().toLower())) {
+            event->acceptProposedAction();
+            return;
+        }
+    }
 }
 
 void MainWindow::dropEvent(QDropEvent *event)
 {
-    const QList<QUrl> urls = event->mimeData()->urls();
-    for (const QUrl &url : urls) {
-        if (url.isLocalFile())
-            openFile(url.toLocalFile());
+    int opened = 0;
+    int skipped = 0;
+    for (const QUrl &url : event->mimeData()->urls()) {
+        if (!url.isLocalFile() || QFileInfo(url.toLocalFile()).isDir()) {
+            ++skipped;
+            continue;
+        }
+        if (openFile(url.toLocalFile()))
+            ++opened;
+        else
+            ++skipped;
     }
+    if (opened > 0)
+        report(tr("Opened %n document(s).", nullptr, opened));
+    else if (skipped > 0)
+        report(tr("None of the dropped files could be opened."));
     event->acceptProposedAction();
 }
 

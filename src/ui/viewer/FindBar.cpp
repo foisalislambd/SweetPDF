@@ -7,16 +7,19 @@
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QSignalBlocker>
 #include <QLineEdit>
 #include <QTimer>
 #include <QToolButton>
 
+#include <QElapsedTimer>
+
 namespace sweet::ui {
 namespace {
 
-/// Pages scanned per tick. Small enough that typing stays smooth on a slow
-/// machine, large enough that a normal document finishes in a blink.
-constexpr int pagesPerChunk = 4;
+/// Time budget per scan tick. A fixed page count janks on dense pages and
+/// crawls on light ones; a budget keeps typing smooth either way.
+constexpr int scanBudgetMs = 8;
 
 QToolButton *makeToggle(const QString &tooltip)
 {
@@ -45,6 +48,8 @@ FindBar::FindBar(core::DocumentSession *session, QWidget *parent)
 
     m_field = new QLineEdit(this);
     m_field->setPlaceholderText(tr("Find in document"));
+    m_field->setAccessibleName(tr("Find in document"));
+    m_field->installEventFilter(this);
     m_field->setClearButtonEnabled(true);
     m_field->setMinimumWidth(140);
     row->addWidget(m_field);
@@ -53,6 +58,7 @@ FindBar::FindBar(core::DocumentSession *session, QWidget *parent)
     m_status->setObjectName(QStringLiteral("Caption"));
     m_status->setMinimumWidth(74);
     m_status->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    m_status->setAccessibleName(tr("Search results"));
     m_status->setFont(themeFont(TextRole::Small));
     row->addWidget(m_status);
 
@@ -75,6 +81,14 @@ FindBar::FindBar(core::DocumentSession *session, QWidget *parent)
         button->setParent(this);
         row->addWidget(button);
     }
+
+    m_caseButton->setAccessibleName(tr("Match case"));
+    m_wordsButton->setAccessibleName(tr("Whole words only"));
+    m_regexButton->setAccessibleName(tr("Regular expression"));
+    m_redactButton->setAccessibleName(tr("Mark every match for redaction"));
+    m_previousButton->setAccessibleName(tr("Previous match"));
+    m_nextButton->setAccessibleName(tr("Next match"));
+    m_closeButton->setAccessibleName(tr("Close find bar"));
 
     applyThemeIcons();
     connect(&Theme::instance(), &Theme::changed, this, [this] {
@@ -99,8 +113,21 @@ FindBar::FindBar(core::DocumentSession *session, QWidget *parent)
     connect(m_redactButton, &QToolButton::clicked, this, &FindBar::redactRequested);
     connect(m_closeButton, &QToolButton::clicked, this, &FindBar::dismiss);
 
-    // A new document invalidates every hit.
-    connect(m_session, &core::DocumentSession::documentChanged, this, &FindBar::restartSearch);
+    // A new document invalidates every hit. While the bar is hidden there is
+    // nothing to search for: scanning anyway would highlight matches and jump
+    // the view on open, for a query the reader dismissed earlier.
+    connect(m_session, &core::DocumentSession::documentChanged, this, [this] {
+        if (isVisible())
+            restartSearch();
+        else {
+            m_scanner->stop();
+            m_hits.clear();
+            m_byPage.clear();
+            m_current = -1;
+            m_needle.clear();
+            updateStatus();
+        }
+    });
 
     updateStatus();
 }
@@ -117,8 +144,12 @@ void FindBar::applyThemeIcons()
 
 void FindBar::activate(const QString &initialText)
 {
-    if (!initialText.isEmpty())
+    const bool seeded = !initialText.isEmpty() && initialText != m_field->text();
+    if (seeded) {
+        // setText fires textChanged, which already restarts the search.
+        const QSignalBlocker blocker(m_field);
         m_field->setText(initialText);
+    }
     show();
     raise();
     m_field->setFocus();
@@ -134,6 +165,9 @@ void FindBar::dismiss()
     m_hits.clear();
     m_byPage.clear();
     m_current = -1;
+    m_needle.clear();
+    m_searchError.clear();
+    updateStatus();
     Q_EMIT matchesChanged(m_byPage);
     Q_EMIT dismissed();
 }
@@ -183,7 +217,7 @@ void FindBar::restartSearch()
 
     // Start from the page being read, wrapping at the end, so the first hit found
     // is the one nearest to where the reader is.
-    m_nextPageToScan = 0;
+    m_scanStartPage = qBound(0, m_session->currentPage(), m_session->pageCount() - 1);
     m_scanner->start();
     updateStatus();
 }
@@ -197,11 +231,16 @@ void FindBar::scanNextChunk()
     }
 
     const int pages = document->pageCount();
-    const int startPage = m_session->currentPage();
+    const int startPage = m_scanStartPage;
     const auto sensitivity = m_caseButton->isChecked() ? Qt::CaseSensitive : Qt::CaseInsensitive;
     const bool wholeWords = m_wordsButton->isChecked();
 
-    for (int step = 0; step < pagesPerChunk && m_nextPageToScan < pages; ++step) {
+    QElapsedTimer budget;
+    budget.start();
+    // At least one page per tick, then as many as fit in the budget.
+    for (int step = 0; m_nextPageToScan < pages
+         && (step == 0 || budget.elapsed() < scanBudgetMs);
+         ++step) {
         // Scanned in reading order starting at the current page, so results come
         // back in the order the reader will meet them.
         const int pageIndex = (startPage + m_nextPageToScan) % pages;
@@ -277,6 +316,7 @@ void FindBar::updateStatus()
     const bool enabled = !m_hits.isEmpty();
     m_nextButton->setEnabled(enabled);
     m_previousButton->setEnabled(enabled);
+    m_redactButton->setEnabled(enabled);
 
     if (m_needle.isEmpty()) {
         m_status->clear();
@@ -297,6 +337,21 @@ void FindBar::updateStatus()
     m_status->setText(m_scanner->isActive()
                           ? tr("%1 of %2+").arg(position).arg(m_hits.size())
                           : tr("%1 of %2").arg(position).arg(m_hits.size()));
+}
+
+bool FindBar::eventFilter(QObject *watched, QEvent *event)
+{
+    // Shift+Enter walks backwards, as in browsers; returnPressed alone cannot
+    // tell the two apart.
+    if (watched == m_field && event->type() == QEvent::KeyPress) {
+        auto *key = static_cast<QKeyEvent *>(event);
+        if ((key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter)
+            && key->modifiers().testFlag(Qt::ShiftModifier)) {
+            findPrevious();
+            return true;
+        }
+    }
+    return QFrame::eventFilter(watched, event);
 }
 
 void FindBar::keyPressEvent(QKeyEvent *event)
