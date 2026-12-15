@@ -38,6 +38,7 @@ private:
     QLabel *m_summary = nullptr;
     QLineEdit *m_filter = nullptr;
     QPushButton *m_save = nullptr;
+    QPushButton *m_remove = nullptr;
     QLabel *m_glyph = nullptr;
 };
 

@@ -8,6 +8,7 @@ class QLabel;
 class QLineEdit;
 class QListWidget;
 class QListWidgetItem;
+class QPushButton;
 class QTimer;
 
 namespace sweet::core {
@@ -34,6 +35,7 @@ public:
 Q_SIGNALS:
     /// The user picked a comment and wants to see it on the page.
     void annotationActivated(int pageIndex, int objectNumber);
+    void statusMessage(const QString &message);
 
 private:
     void scheduleRebuild();
@@ -48,6 +50,8 @@ private:
     QLabel *m_glyph = nullptr;
     QWidget *m_emptyState = nullptr;
     QTimer *m_rebuildTimer = nullptr;
+    QPushButton *m_exportSummary = nullptr;
+    QPushButton *m_removeAll = nullptr;
 };
 
 } // namespace sweet::ui
