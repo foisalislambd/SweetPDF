@@ -9,7 +9,7 @@ from commits; this file records the changes worth knowing about as a user.
 
 ## Unreleased
 
-Everything below is in `main` and will go out with the next tagged release.
+## [1.2.0] - 2026-12-15
 
 ### Fixed
 
