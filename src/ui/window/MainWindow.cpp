@@ -1515,9 +1515,7 @@ bool MainWindow::openFile(const QString &path)
         session->deleteLater();
         if (!error.isEmpty())
             QMessageBox::warning(this, tr("Could not open the document"),
-                                 tr("%1
-
-%2").arg(QFileInfo(path).fileName(), error));
+                                 tr("%1\n\n%2").arg(QFileInfo(path).fileName(), error));
         return false;
     }
 
