@@ -33,6 +33,8 @@ enum class Tool {
     Redact,
     Shape,
     Ellipse,
+    Polygon,
+    PolyLine,
     Line,
     Arrow,
     Callout,
@@ -119,6 +121,9 @@ public:
     bool modifyAnnotation(const Annotation &before, const QColor &color, qreal opacity,
                           const QString &contents);
 
+    /// Marks a comment resolved (or reopens it), as one undo step.
+    bool setAnnotationResolved(int pageIndex, int objectNumber, bool resolved);
+
     QList<Annotation> annotationsOnPage(int pageIndex) const;
 
     /// Currently selected annotation, or an object number of 0 for none.
@@ -201,6 +206,10 @@ public:
 
     bool addEmbeddedFile(const QString &name, const QByteArray &data, const QString &mimeType);
     bool removeEmbeddedFile(const QString &name);
+    bool renameEmbeddedFile(const QString &oldName, const QString &newName);
+    /// Replaces the outline from exportOutline() text, undoably.
+    bool importOutline(const QString &text);
+    bool setLayerLocked(int index, bool locked);
     /// Removes every markup annotation as one undoable step. Returns count.
     int removeAllAnnotations(bool includeLinks = false);
     /// Reverses the page order as one undoable step.
@@ -229,6 +238,7 @@ public:
                           const QString &contents);
     bool applyDocumentInfo(const DocumentInfo &info);
     bool applyAnnotationRect(int pageIndex, int objectNumber, const QRectF &rect);
+    bool writeAnnotationState(int pageIndex, int objectNumber, const QString &state);
     bool restoreDocumentBytes(const QByteArray &bytes);
 
 public Q_SLOTS:

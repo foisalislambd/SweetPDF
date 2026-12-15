@@ -349,8 +349,9 @@ int main(int argc, char *argv[])
             // run the rest of the suite; CI installs the eng pack so this path
             // is covered there.
             if (!hasEng) {
-                std::printf("  skip  OCR (install tesseract-ocr-eng / tesseract-data-eng)\n");
+                std::printf("  OCR SKIPPED: no eng language data (install tesseract-ocr-eng / tesseract-data-eng)\n");
             } else {
+                std::printf("  OCR RAN: eng data found in %s\n", qPrintable(tessdata));
                 const QString searchable =
                     QDir(workDir).filePath(QStringLiteral("searchable.pdf"));
                 exporter::toSearchablePdf(*document, searchable, QStringLiteral("eng"), tessdata,
@@ -799,8 +800,9 @@ int main(int argc, char *argv[])
                 !tessdata.isEmpty()
                 && exporter::installedOcrLanguages(tessdata).contains(QStringLiteral("eng"));
             if (!hasEng) {
-                std::printf("  skip  OCR unicode/cancel (no eng data)\n");
+                std::printf("  OCR SKIPPED: unicode/cancel checks need eng data\n");
             } else {
+                std::printf("  OCR RAN: unicode/cancel checks with eng data\n");
                 const QString unicodeOut =
                     QDir(workDir).filePath(QStringLiteral("Résultat OCR.PDF"));
                 exporter::toSearchablePdf(*document, unicodeOut, QStringLiteral("eng"),
@@ -820,6 +822,259 @@ int main(int argc, char *argv[])
                 check(kept.open(QIODevice::ReadOnly) && kept.readAll() == "keep me",
                       "cancelling OCR preserves the existing output");
             }
+        }
+
+
+        std::printf("wave2 core\n");
+        {
+            auto document = PdfDocument::open(source);
+            const auto fieldNamed = [&document](const QString &name) {
+                for (const FormField &field : forms::all(*document)) {
+                    if (field.name == name)
+                        return field;
+                }
+                return FormField{};
+            };
+
+            // Form field properties: max length, required, choice rules.
+            check(forms::createField(*document, 0, forms::NewFieldKind::Text,
+                                     QStringLiteral("w2name"), QRectF(72, 500, 180, 20), {}),
+                  "wave2 text field created");
+            FormField text = fieldNamed(QStringLiteral("w2name"));
+            check(forms::setMaxLength(*document, text.pageIndex, text.objectNumber, 3),
+                  "max length can be set");
+            check(forms::setRequired(*document, text.pageIndex, text.objectNumber, true),
+                  "required can be set");
+            text = fieldNamed(QStringLiteral("w2name"));
+            checkEqual(text.maxLength, 3, "max length reads back");
+            check(text.required, "required reads back");
+            check(!forms::setValue(*document, text.pageIndex, text.objectNumber,
+                                   QStringLiteral("abcd")),
+                  "a value over max length is refused");
+            check(forms::setValue(*document, text.pageIndex, text.objectNumber,
+                                  QStringLiteral("abc")),
+                  "a value at max length is accepted");
+
+            check(forms::createField(*document, 0, forms::NewFieldKind::Combo,
+                                     QStringLiteral("w2colour"), QRectF(72, 530, 180, 20),
+                                     { QStringLiteral("Red"), QStringLiteral("Green") }),
+                  "closed combo created");
+            FormField combo = fieldNamed(QStringLiteral("w2colour"));
+            check(!combo.editableCombo, "closed combo is not editable");
+            check(!forms::setValue(*document, combo.pageIndex, combo.objectNumber,
+                                   QStringLiteral("Blue")),
+                  "closed combo refuses a value outside its options");
+            check(forms::setValue(*document, combo.pageIndex, combo.objectNumber,
+                                  QStringLiteral("Red")),
+                  "closed combo accepts an option");
+
+            check(forms::createField(*document, 0, forms::NewFieldKind::EditableCombo,
+                                     QStringLiteral("w2city"), QRectF(72, 560, 180, 20),
+                                     { QStringLiteral("Dhaka") }),
+                  "editable combo created");
+            FormField editable = fieldNamed(QStringLiteral("w2city"));
+            check(editable.editableCombo, "editable combo reads back as editable");
+            check(forms::setValue(*document, editable.pageIndex, editable.objectNumber,
+                                  QStringLiteral("Chattogram")),
+                  "editable combo accepts typed text");
+
+            check(forms::createField(*document, 0, forms::NewFieldKind::MultiSelectListBox,
+                                     QStringLiteral("w2tags"), QRectF(72, 590, 180, 40),
+                                     { QStringLiteral("A"), QStringLiteral("B"),
+                                       QStringLiteral("C") }),
+                  "multi-select list box created");
+            FormField tags = fieldNamed(QStringLiteral("w2tags"));
+            check(tags.multiSelect, "multi-select reads back");
+            check(forms::setValues(*document, tags.pageIndex, tags.objectNumber,
+                                   { QStringLiteral("A"), QStringLiteral("C") }),
+                  "several values can be selected");
+            tags = fieldNamed(QStringLiteral("w2tags"));
+            checkEqual(tags.values.size(), qsizetype(2), "both selections read back");
+            check(!forms::setValues(*document, tags.pageIndex, tags.objectNumber,
+                                    { QStringLiteral("A"), QStringLiteral("Nope") }),
+                  "multi-select refuses a value outside its options");
+
+            // Attachment rename, including the duplicate guard.
+            check(document->addEmbeddedFile(QStringLiteral("w2-a.txt"), QByteArray("data"),
+                                            QStringLiteral("text/plain")),
+                  "attachment for rename added");
+            check(document->addEmbeddedFile(QStringLiteral("w2-c.txt"), QByteArray("x"),
+                                            QStringLiteral("text/plain")),
+                  "second attachment added");
+            check(document->renameEmbeddedFile(QStringLiteral("w2-a.txt"),
+                                               QStringLiteral("w2-b.txt")),
+                  "attachment can be renamed");
+            check(!document->renameEmbeddedFile(QStringLiteral("w2-b.txt"),
+                                                QStringLiteral("w2-c.txt")),
+                  "renaming onto an existing attachment is refused");
+            check(!document->renameEmbeddedFile(QStringLiteral("w2-missing.txt"),
+                                                QStringLiteral("w2-d.txt")),
+                  "renaming a missing attachment is refused");
+            bool renamedListed = false;
+            for (const EmbeddedFile &file : document->embeddedFiles())
+                renamedListed = renamedListed || file.name == QStringLiteral("w2-b.txt");
+            check(renamedListed, "renamed attachment lists under its new name");
+
+            // Annotation reply threading and resolved state.
+            AnnotationSpec note;
+            note.type = AnnotationType::Note;
+            note.pageIndex = 0;
+            note.rect = QRectF(500, 90, 20, 20);
+            note.contents = QStringLiteral("parent comment");
+            const int parent = annotations::add(*document, note);
+            check(parent != 0, "parent comment created");
+            AnnotationSpec reply;
+            reply.type = AnnotationType::Note;
+            reply.pageIndex = 0;
+            reply.rect = QRectF(500, 120, 20, 20);
+            reply.contents = QStringLiteral("a reply");
+            reply.inReplyTo = parent;
+            const int replyNumber = annotations::add(*document, reply);
+            check(replyNumber != 0, "reply comment created");
+            check(annotations::setResolved(*document, 0, parent, true),
+                  "comment can be resolved");
+            bool replyThreaded = false;
+            bool parentResolved = false;
+            for (const Annotation &annotation : annotations::onPage(*document, 0)) {
+                if (annotation.objectNumber == replyNumber)
+                    replyThreaded = annotation.inReplyTo == parent;
+                if (annotation.objectNumber == parent)
+                    parentResolved = annotation.resolved
+                        && annotation.state == QStringLiteral("Completed");
+            }
+            check(replyThreaded, "reply points at its parent");
+            check(parentResolved, "resolved state reads back");
+            check(!annotations::setState(*document, 0, parent, QStringLiteral("Bogus")),
+                  "an unknown review state is refused");
+
+            // Fonts, JavaScript, outline text, crop box, search, counts.
+            const QList<FontInfo> fonts = document->fonts();
+            check(!fonts.isEmpty() && !fonts.first().name.isEmpty(),
+                  "document fonts are listed with names");
+
+            check(document->addJavaScript(QStringLiteral("w2script"),
+                                          QStringLiteral("app.alert('hi');")),
+                  "document JavaScript can be added");
+            const QList<JavaScriptAction> scripts = document->javaScriptActions();
+            checkEqual(scripts.size(), qsizetype(1), "JavaScript action is listed");
+            check(!scripts.isEmpty()
+                      && scripts.first().code.contains(QStringLiteral("app.alert")),
+                  "JavaScript code reads back");
+            check(document->removeJavaScript(QStringLiteral("w2script")),
+                  "JavaScript action can be removed");
+            check(document->javaScriptActions().isEmpty(), "JavaScript list is empty again");
+            check(document->addJavaScript(QStringLiteral("w2again"), QStringLiteral("1;")),
+                  "second script added for remove-all");
+            checkEqual(document->removeAllJavaScript(), 1, "remove-all removes the script");
+
+            check(document->importOutline(
+                      QStringLiteral("Alpha\t1\n\tBeta\t2\nGamma\t1")),
+                  "outline text can be imported");
+            checkEqual(document->outline().size(), qsizetype(2),
+                       "imported outline has two roots");
+            check(!document->outline().isEmpty()
+                      && document->outline().first().children.size() == 1,
+                  "imported outline keeps nesting");
+            check(document->exportOutline().contains(QStringLiteral("Beta\t2")),
+                  "outline exports back to text");
+            check(!document->importOutline(QStringLiteral("Nowhere\t9999")),
+                  "outline import refuses a page outside the document");
+
+            const QRectF crop = document->pageCropBox(0);
+            check(!crop.isEmpty(), "crop box reads back");
+            document->setPageCropBox(0, crop.adjusted(36, 36, -36, -36));
+            check(document->pageCropBox(0).width() < crop.width(),
+                  "crop box can be set directly");
+            bool cropThrew = false;
+            try {
+                document->setPageCropBox(0, crop.adjusted(-100, -100, 100, 100));
+            } catch (const std::exception &) {
+                cropThrew = true;
+            }
+            check(cropThrew, "a crop box outside the media box is refused");
+
+            const DocumentSearchResult found =
+                document->searchDocument(QStringLiteral("SweetPDF"), {});
+            check(found.totalHits > 0 && !found.cancelled,
+                  "document search finds hits on every page scan");
+            checkEqual(found.pagesScanned, document->pageCount(),
+                       "document search scans all pages");
+            const DocumentSearchResult cancelled = document->searchDocument(
+                QStringLiteral("SweetPDF"), {}, [](int, int) { return false; });
+            check(cancelled.cancelled && cancelled.pagesScanned == 0,
+                  "document search can be cancelled before it starts");
+            const TextStats stats = document->textStats();
+            check(stats.words > 0 && stats.characters >= stats.words,
+                  "word and character counts are reported");
+            const TextStats cancelledStats =
+                document->textStats([](int, int) { return false; });
+            check(cancelledStats.cancelled && cancelledStats.words == 0,
+                  "word count can be cancelled");
+        }
+
+        std::printf("wave2 session/layers\n");
+        {
+            DocumentSession session;
+            QString error;
+            check(session.load(source, QString(), &error), "session opens for wave2");
+            session.setTool(Tool::Polygon);
+            check(session.tool() == Tool::Polygon, "polygon tool exists");
+            session.setTool(Tool::PolyLine);
+            check(session.tool() == Tool::PolyLine, "polyline tool exists");
+
+            AnnotationSpec polygon;
+            polygon.type = AnnotationType::Polygon;
+            polygon.pageIndex = 0;
+            polygon.points = { QPointF(100, 100), QPointF(200, 100), QPointF(150, 180) };
+            polygon.color = Qt::red;
+            const int beforeCount = int(session.annotationsOnPage(0).size());
+            check(session.addAnnotation(polygon), "polygon added through the session");
+            checkEqual(int(session.annotationsOnPage(0).size()), beforeCount + 1,
+                       "polygon is on the page");
+            session.undoStack()->undo();
+            checkEqual(int(session.annotationsOnPage(0).size()), beforeCount,
+                       "undo removes the polygon");
+            session.undoStack()->redo();
+            checkEqual(int(session.annotationsOnPage(0).size()), beforeCount + 1,
+                       "redo restores the polygon");
+
+            const int polygonNumber = session.annotationsOnPage(0).last().objectNumber;
+            check(session.setAnnotationResolved(0, polygonNumber, true),
+                  "session can resolve a comment");
+            session.undoStack()->undo();
+            bool stillResolved = false;
+            for (const Annotation &annotation : session.annotationsOnPage(0)) {
+                if (annotation.objectNumber == polygonNumber)
+                    stillResolved = annotation.resolved;
+            }
+            check(!stillResolved, "undo reopens the comment");
+
+            check(session.addEmbeddedFile(QStringLiteral("w2-session.txt"),
+                                          QByteArray("hi"), QStringLiteral("text/plain")),
+                  "session attachment added");
+            check(session.renameEmbeddedFile(QStringLiteral("w2-session.txt"),
+                                             QStringLiteral("w2-renamed.txt")),
+                  "session attachment renamed");
+            session.undoStack()->undo();
+            bool oldNameBack = false;
+            for (const EmbeddedFile &file : session.document()->embeddedFiles())
+                oldNameBack = oldNameBack || file.name == QStringLiteral("w2-session.txt");
+            check(oldNameBack, "undo restores the attachment name");
+
+            // Locked optional-content layer: create, lock, reopen, refuse.
+            auto layered = PdfDocument::createEmpty(QSizeF(595, 842));
+            const int layerIndex = layered->addLayer(QStringLiteral("W2 Layer"));
+            check(layerIndex >= 0, "a layer can be added");
+            check(layered->setLayerLocked(layerIndex, true), "layer can be locked");
+            auto reopened = PdfDocument::openFromBytes(layered->toBytes(), QString());
+            const QList<OptionalLayer> layers = reopened->layers();
+            check(!layers.isEmpty() && layers.first().locked,
+                  "locked layer reads back after reopening");
+            check(!reopened->setLayerEnabled(0, false),
+                  "a locked layer refuses to toggle");
+            check(reopened->setLayerLocked(0, false), "layer can be unlocked");
+            check(reopened->setLayerEnabled(0, false),
+                  "an unlocked layer toggles again");
         }
 
     } catch (const std::exception &failure) {

@@ -9,10 +9,50 @@
 
 #include <QCoreApplication>
 
+#include <functional>
+
 #include <mupdf/pdf.h>
 
 namespace sweet::core::forms {
 namespace {
+
+// Field-flag bits from the PDF specification (Ff). MuPDF names some of
+// these; the choice/text bits below are spelled out so the meaning is
+// visible where they are used.
+constexpr int kTextPassword = 1 << 13;
+constexpr int kChoiceEdit = 1 << 18;        ///< Editable combo box.
+constexpr int kChoiceMultiSelect = 1 << 21; ///< List box, several choices.
+
+/// The dictionary that carries the field entries. Widgets of a field with
+/// several appearances are kids; FT/Ff/MaxLen live on the parent, and
+/// writing them on the kid would leave the other widgets unchanged.
+pdf_obj *fieldDict(fz_context *ctx, pdf_obj *object)
+{
+    for (pdf_obj *node = object; node; node = pdf_dict_get(ctx, node, PDF_NAME(Parent))) {
+        if (pdf_dict_get(ctx, node, PDF_NAME(FT)))
+            return node;
+    }
+    return object;
+}
+
+/// Inheritable integer entry (MaxLen may sit on a parent field).
+int inheritableInt(fz_context *ctx, pdf_obj *object, const char *key)
+{
+    for (pdf_obj *node = object; node; node = pdf_dict_get(ctx, node, PDF_NAME(Parent))) {
+        if (pdf_obj *value = pdf_dict_gets(ctx, node, key))
+            return pdf_to_int(ctx, value);
+    }
+    return 0;
+}
+
+pdf_obj *inheritableValue(fz_context *ctx, pdf_obj *object)
+{
+    for (pdf_obj *node = object; node; node = pdf_dict_get(ctx, node, PDF_NAME(Parent))) {
+        if (pdf_obj *value = pdf_dict_get(ctx, node, PDF_NAME(V)))
+            return value;
+    }
+    return nullptr;
+}
 
 FieldType typeOf(fz_context *ctx, pdf_annot *widget, int flags)
 {
@@ -75,12 +115,32 @@ FormField describe(fz_context *ctx, pdf_annot *widget, int pageIndex)
     field.readOnly = (flags & PDF_FIELD_IS_READ_ONLY) != 0 || pdf_widget_is_readonly(ctx, widget);
     field.required = (flags & PDF_FIELD_IS_REQUIRED) != 0;
     field.multiline = (flags & PDF_TX_FIELD_IS_MULTILINE) != 0;
+    field.password = (flags & kTextPassword) != 0;
+    // The edit/multi-select bits only mean anything on choice fields; the
+    // same bits are other flags on text and button fields.
+    field.editableCombo = field.type == FieldType::ComboBox && (flags & kChoiceEdit) != 0;
+    field.multiSelect = field.type == FieldType::ListBox && (flags & kChoiceMultiSelect) != 0;
+    if (field.type == FieldType::Text)
+        field.maxLength = qMax(0, inheritableInt(ctx, object, "MaxLen"));
 
     field.name = ownedString(ctx, pdf_load_field_name(ctx, object));
     if (const char *label = pdf_field_label(ctx, object))
         field.label = QString::fromUtf8(label);
     if (const char *value = pdf_field_value(ctx, object))
         field.value = QString::fromUtf8(value);
+    // A multi-select value is an array in /V; pdf_field_value only surfaces
+    // one string, so read the array directly to keep every selection.
+    if (pdf_obj *stored = inheritableValue(ctx, object); stored && pdf_is_array(ctx, stored)) {
+        const int count = pdf_array_len(ctx, stored);
+        for (int index = 0; index < count; ++index) {
+            if (const char *entry = pdf_to_text_string(ctx, pdf_array_get(ctx, stored, index)))
+                field.values.append(QString::fromUtf8(entry));
+        }
+        if (!field.values.isEmpty())
+            field.value = field.values.join(QLatin1Char('\n'));
+    } else if (!field.value.isEmpty()) {
+        field.values = { field.value };
+    }
     field.rect = toQRectF(pdf_bound_widget(ctx, widget));
 
     if (field.type == FieldType::ComboBox || field.type == FieldType::ListBox)
@@ -217,7 +277,38 @@ bool setValue(PdfDocument &document, int pageIndex, int objectNumber, const QStr
             || (pdf_field_flags(ctx, pdf_annot_obj(ctx, widget)) & PDF_FIELD_IS_READ_ONLY) != 0)
             return;
 
-        switch (pdf_widget_type(ctx, widget)) {
+        const int fieldFlags = pdf_field_flags(ctx, pdf_annot_obj(ctx, widget));
+        const enum pdf_widget_type widgetType = pdf_widget_type(ctx, widget);
+        if (widgetType == PDF_WIDGET_TYPE_TEXT) {
+            const int maxLength =
+                inheritableInt(ctx, pdf_annot_obj(ctx, widget), "MaxLen");
+            // MaxLen counts characters, not bytes or UTF-16 units.
+            if (maxLength > 0 && int(value.toUcs4().size()) > maxLength)
+                return;
+        }
+        if ((widgetType == PDF_WIDGET_TYPE_COMBOBOX
+             || widgetType == PDF_WIDGET_TYPE_LISTBOX)
+            && !value.isEmpty()) {
+            const bool editable = widgetType == PDF_WIDGET_TYPE_COMBOBOX
+                && (fieldFlags & kChoiceEdit) != 0;
+            const bool multi = widgetType == PDF_WIDGET_TYPE_LISTBOX
+                && (fieldFlags & kChoiceMultiSelect) != 0;
+            if (!editable) {
+                // A closed choice field can only hold its own options.
+                // MuPDF would store anything, leaving a value no reader
+                // can display as selected.
+                const QStringList options = choicesOf(ctx, widget);
+                const QStringList wanted =
+                    multi ? value.split(QLatin1Char('\n'), Qt::SkipEmptyParts)
+                          : QStringList{ value };
+                for (const QString &entry : wanted) {
+                    if (!options.contains(entry))
+                        return;
+                }
+            }
+        }
+
+        switch (widgetType) {
         case PDF_WIDGET_TYPE_SIGNATURE:
         case PDF_WIDGET_TYPE_UNKNOWN:
             // Writing a value into a signature field corrupts the signature
@@ -227,9 +318,33 @@ bool setValue(PdfDocument &document, int pageIndex, int objectNumber, const QStr
             accepted = pdf_set_text_field_value(ctx, widget, utf8.constData()) != 0;
             break;
         case PDF_WIDGET_TYPE_COMBOBOX:
-        case PDF_WIDGET_TYPE_LISTBOX:
-            accepted = pdf_set_choice_field_value(ctx, widget, utf8.constData()) != 0;
+        case PDF_WIDGET_TYPE_LISTBOX: {
+            if (widgetType == PDF_WIDGET_TYPE_LISTBOX
+                && (fieldFlags & kChoiceMultiSelect) != 0
+                && value.contains(QLatin1Char('\n'))) {
+                // Several selections are an array in /V plus the /I index
+                // list; a single string would collapse them into one
+                // bogus option that matches nothing.
+                const QStringList wanted =
+                    value.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+                const QStringList options = choicesOf(ctx, widget);
+                pdf_obj *field = fieldDict(ctx, pdf_annot_obj(ctx, widget));
+                pdf_obj *stored = pdf_new_array(ctx, pdf, int(wanted.size()));
+                pdf_obj *indices = pdf_new_array(ctx, pdf, int(wanted.size()));
+                for (const QString &entry : wanted) {
+                    pdf_array_push_text_string(ctx, stored, entry.toUtf8().constData());
+                    pdf_array_push_int(ctx, indices, int(options.indexOf(entry)));
+                }
+                pdf_dict_put_drop(ctx, field, PDF_NAME(V), stored);
+                pdf_obj *indexKey = pdf_new_name(ctx, "I");
+                pdf_dict_put_drop(ctx, field, indexKey, indices);
+                pdf_drop_obj(ctx, indexKey);
+                accepted = true;
+            } else {
+                accepted = pdf_set_choice_field_value(ctx, widget, utf8.constData()) != 0;
+            }
             break;
+        }
         case PDF_WIDGET_TYPE_BUTTON: {
             // A pushbutton runs an action; it has no value. Checkboxes and
             // radio buttons share the button type in some files, told apart
@@ -269,6 +384,73 @@ bool setValue(PdfDocument &document, int pageIndex, int objectNumber, const QStr
         }
     }
     return found && accepted;
+}
+
+bool setValues(PdfDocument &document, int pageIndex, int objectNumber,
+               const QStringList &values)
+{
+    // One value still goes through setValue so validation stays in one place.
+    return setValue(document, pageIndex, objectNumber, values.join(QLatin1Char('\n')));
+}
+
+namespace {
+
+bool writeFieldProperty(PdfDocument &document, int pageIndex, int objectNumber,
+                        const std::function<void(fz_context *, pdf_obj *)> &write)
+{
+    document.ensureStructure();
+    bool written = false;
+    const bool found = withWidget(
+        document, pageIndex, objectNumber,
+        [&](fz_context *ctx, pdf_document *, pdf_annot *widget) {
+            write(ctx, fieldDict(ctx, pdf_annot_obj(ctx, widget)));
+            pdf_update_widget(ctx, widget);
+            written = true;
+        });
+    if (found && written) {
+        if (auto page = document.page(pageIndex))
+            page->discardDisplayList();
+    }
+    return found && written;
+}
+
+void writeFlag(fz_context *ctx, pdf_obj *field, int bit, bool on)
+{
+    const int flags = pdf_dict_get_int(ctx, field, PDF_NAME(Ff));
+    pdf_dict_put_int(ctx, field, PDF_NAME(Ff), on ? (flags | bit) : (flags & ~bit));
+}
+
+} // namespace
+
+bool setMaxLength(PdfDocument &document, int pageIndex, int objectNumber, int maxLength)
+{
+    if (maxLength < 0)
+        return false;
+    return writeFieldProperty(document, pageIndex, objectNumber,
+                              [maxLength](fz_context *ctx, pdf_obj *field) {
+                                  pdf_obj *key = pdf_new_name(ctx, "MaxLen");
+                                  if (maxLength == 0)
+                                      pdf_dict_del(ctx, field, key);
+                                  else
+                                      pdf_dict_put_int(ctx, field, key, maxLength);
+                                  pdf_drop_obj(ctx, key);
+                              });
+}
+
+bool setRequired(PdfDocument &document, int pageIndex, int objectNumber, bool required)
+{
+    return writeFieldProperty(document, pageIndex, objectNumber,
+                              [required](fz_context *ctx, pdf_obj *field) {
+                                  writeFlag(ctx, field, PDF_FIELD_IS_REQUIRED, required);
+                              });
+}
+
+bool setReadOnly(PdfDocument &document, int pageIndex, int objectNumber, bool readOnly)
+{
+    return writeFieldProperty(document, pageIndex, objectNumber,
+                              [readOnly](fz_context *ctx, pdf_obj *field) {
+                                  writeFlag(ctx, field, PDF_FIELD_IS_READ_ONLY, readOnly);
+                              });
 }
 
 QString onStateOf(const PdfDocument &document, int pageIndex, int objectNumber)
@@ -497,9 +679,18 @@ bool createField(PdfDocument &document, int pageIndex, NewFieldKind kind, const 
                 pdf_array_push(ctx, kids, obj);
             } else if (kind == NewFieldKind::Signature) {
                 pdf_dict_put(ctx, obj, PDF_NAME(FT), PDF_NAME(Sig));
-            } else if (kind == NewFieldKind::Combo) {
+            } else if (kind == NewFieldKind::Combo || kind == NewFieldKind::EditableCombo
+                       || kind == NewFieldKind::ListBox
+                       || kind == NewFieldKind::MultiSelectListBox) {
                 pdf_dict_put(ctx, obj, PDF_NAME(FT), PDF_NAME(Ch));
-                pdf_dict_put_int(ctx, obj, PDF_NAME(Ff), PDF_CH_FIELD_IS_COMBO);
+                int choiceFlags = 0;
+                if (kind == NewFieldKind::Combo || kind == NewFieldKind::EditableCombo)
+                    choiceFlags |= PDF_CH_FIELD_IS_COMBO;
+                if (kind == NewFieldKind::EditableCombo)
+                    choiceFlags |= kChoiceEdit;
+                if (kind == NewFieldKind::MultiSelectListBox)
+                    choiceFlags |= kChoiceMultiSelect;
+                pdf_dict_put_int(ctx, obj, PDF_NAME(Ff), choiceFlags);
                 pdf_obj *options = pdf_new_array(ctx, pdf, choices.size());
                 for (const QString &choice : choices) {
                     const QByteArray utf8 = choice.toUtf8();

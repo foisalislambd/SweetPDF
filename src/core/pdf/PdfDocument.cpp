@@ -1835,6 +1835,194 @@ bool PdfDocument::moveBookmark(const QList<int> &path, int delta)
     return replaceOutline(tree);
 }
 
+
+namespace {
+
+void exportOutlineLevel(const QList<OutlineNode> &nodes, int depth, QStringList &lines)
+{
+    for (const OutlineNode &node : nodes) {
+        QString title = node.title;
+        // Tabs and newlines are the format's structure; a title carrying
+        // them would not survive the round trip.
+        title.replace(QLatin1Char('\t'), QLatin1Char(' '));
+        title.replace(QLatin1Char('\n'), QLatin1Char(' '));
+        lines.append(QString(depth, QLatin1Char('\t')) + title + QLatin1Char('\t')
+                     + QString::number(node.pageIndex + 1));
+        exportOutlineLevel(node.children, depth + 1, lines);
+    }
+}
+
+} // namespace
+
+QString PdfDocument::exportOutline() const
+{
+    QStringList lines;
+    exportOutlineLevel(m_outline, 0, lines);
+    return lines.join(QLatin1Char('\n'));
+}
+
+bool PdfDocument::importOutline(const QString &text)
+{
+    if (!m_pdf)
+        return false;
+
+    QList<OutlineNode> roots;
+    // Stack of child lists by depth; pointers stay valid because each list
+    // is only appended to at its own depth before going deeper.
+    QList<QList<OutlineNode> *> stack;
+    stack.append(&roots);
+    int previousDepth = -1;
+    for (const QString &rawLine : text.split(QLatin1Char('\n'))) {
+        if (rawLine.trimmed().isEmpty())
+            continue;
+        int depth = 0;
+        while (depth < rawLine.size() && rawLine.at(depth) == QLatin1Char('\t'))
+            ++depth;
+        const QStringList parts = rawLine.mid(depth).split(QLatin1Char('\t'));
+        if (parts.size() != 2 || parts.first().trimmed().isEmpty())
+            return false;
+        bool pageOk = false;
+        const int page = parts.at(1).trimmed().toInt(&pageOk);
+        if (!pageOk || page < 1 || page > m_pageCount)
+            return false;
+        if (depth > previousDepth + 1)
+            return false; // A child needs a parent line above it.
+
+        while (int(stack.size()) > depth + 1)
+            stack.removeLast();
+        OutlineNode node;
+        node.title = parts.first().trimmed();
+        node.pageIndex = page - 1;
+        node.openByDefault = true;
+        stack.last()->append(node);
+        // Descend into the node just added for the next line.
+        QList<OutlineNode> *children = &stack.last()->last().children;
+        if (int(stack.size()) == depth + 1)
+            stack.append(children);
+        else
+            stack[depth + 1] = children;
+        previousDepth = depth;
+    }
+    return replaceOutline(roots);
+}
+
+QRectF PdfDocument::pageCropBox(int index) const
+{
+    if (!m_pdf || index < 0 || index >= m_pageCount)
+        return {};
+    fz_context *ctx = MuContext::forThread();
+    const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
+    QRectF box;
+    fz_try(ctx) {
+        pdf_obj *pageObject = pdf_lookup_page_obj(ctx, m_pdf, index);
+        fz_rect crop = inheritableBox(ctx, pageObject, "CropBox");
+        if (fz_is_empty_rect(crop))
+            crop = inheritableBox(ctx, pageObject, "MediaBox");
+        if (!fz_is_empty_rect(crop))
+            box = toQRectF(crop);
+    }
+    fz_catch(ctx) {
+        qCWarning(lcPdf) << "Could not read crop box:" << MuContext::lastError(ctx);
+        return {};
+    }
+    return box;
+}
+
+void PdfDocument::setPageCropBox(int index, const QRectF &box)
+{
+    pdf_document *pdf = requirePdf();
+    if (index < 0 || index >= m_pageCount)
+        throw MuError(QStringLiteral("That page is not in the document"));
+    if (box.width() < 36.0 || box.height() < 36.0)
+        throw MuError(QStringLiteral("A crop box must leave at least half an inch of page"));
+
+    fz_context *ctx = MuContext::forThread();
+    {
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
+        fz_try(ctx) {
+            pdf_obj *pageObject = pdf_lookup_page_obj(ctx, pdf, index);
+            const fz_rect media = inheritableBox(ctx, pageObject, "MediaBox");
+            if (fz_is_empty_rect(media))
+                fz_throw(ctx, FZ_ERROR_ARGUMENT, "page has no media box");
+            // A crop outside the media box shows area that does not
+            // exist; readers clamp it differently, so refuse it here.
+            if (box.left() < media.x0 || box.top() < media.y0 || box.right() > media.x1
+                || box.bottom() > media.y1)
+                fz_throw(ctx, FZ_ERROR_ARGUMENT, "crop box lies outside the media box");
+            pdf_dict_put_rect(ctx, pageObject, PDF_NAME(CropBox), toFzRect(box));
+        }
+        fz_catch(ctx)
+            MuContext::raise(ctx, QStringLiteral("Could not crop page %1").arg(index + 1));
+    }
+    markEdited();
+    discardPageCaches(index);
+    {
+        const std::lock_guard<std::mutex> guard(m_pageMutex);
+        if (index < m_pages.size()) {
+            if (auto cached = m_pages.at(index).lock())
+                cached->refreshBounds();
+        }
+    }
+    updateCachedPageSize(index);
+}
+
+DocumentSearchResult PdfDocument::searchDocument(const QString &needle,
+                                                 const PdfPage::FindOptions &options,
+                                                 const ScanProgress &progress) const
+{
+    DocumentSearchResult result;
+    if (needle.isEmpty())
+        return result;
+    for (int index = 0; index < m_pageCount; ++index) {
+        if (progress && !progress(index, m_pageCount)) {
+            result.cancelled = true;
+            break;
+        }
+        auto page = this->page(index);
+        if (!page)
+            continue;
+        const PdfPage::FindResult found = page->findText(needle, options);
+        ++result.pagesScanned;
+        if (!found.error.isEmpty()) {
+            result.error = found.error;
+            break;
+        }
+        if (!found.ranges.isEmpty()) {
+            result.totalHits += int(found.ranges.size());
+            result.hits.append(DocumentSearchHit{ index, found.ranges });
+        }
+    }
+    return result;
+}
+
+TextStats PdfDocument::textStats(const ScanProgress &progress) const
+{
+    TextStats stats;
+    for (int index = 0; index < m_pageCount; ++index) {
+        if (progress && !progress(index, m_pageCount)) {
+            stats.cancelled = true;
+            break;
+        }
+        auto page = this->page(index);
+        if (!page)
+            continue;
+        ++stats.pagesScanned;
+        bool inWord = false;
+        for (const QChar character : page->text()) {
+            if (character.isSpace()) {
+                inWord = false;
+            } else {
+                ++stats.characters;
+                if (!inWord) {
+                    ++stats.words;
+                    inWord = true;
+                }
+            }
+        }
+    }
+    return stats;
+}
+
 QString PdfDocument::pageLabel(int index) const
 {
     if (!m_pdf || index < 0 || index >= m_pageCount)

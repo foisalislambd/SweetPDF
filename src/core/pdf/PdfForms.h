@@ -43,11 +43,18 @@ struct FormField
     QString name;
     QString label;   ///< Tooltip text from the document, if the author set one.
     QString value;
+    /// Every selected value. One entry for most fields; a multi-select list
+    /// box can hold several, and `value` then joins them with newlines.
+    QStringList values;
     QStringList options; ///< Choices for combo and list boxes.
     QRectF rect;         ///< Widget box in unrotated page points.
     bool readOnly = false;
     bool required = false;
     bool multiline = false;
+    bool editableCombo = false; ///< Combo box that also accepts typed text.
+    bool multiSelect = false;   ///< List box that accepts several choices.
+    bool password = false;      ///< Text field whose input is masked.
+    int maxLength = 0;          ///< Text length limit in characters; 0 = none.
     bool signed_ = false; ///< Signature fields that already carry a signature.
     SignatureStatus signature = SignatureStatus::NotApplicable;
 };
@@ -66,7 +73,7 @@ QList<FormField> onPage(const PdfDocument &document, int pageIndex);
 /// True when the document has at least one widget, i.e. it is a form.
 bool hasFields(const PdfDocument &document);
 
-enum class NewFieldKind { Text, Checkbox, Combo, Radio, Signature };
+enum class NewFieldKind { Text, Checkbox, Combo, Radio, Signature, EditableCombo, ListBox, MultiSelectListBox };
 
 /// Adds a widget to the page and to the document's AcroForm. `choices` is the
 /// option list for a combo box. The rectangle is in unrotated page points.
@@ -78,6 +85,18 @@ bool createField(PdfDocument &document, int pageIndex, NewFieldKind kind, const 
 /// field is missing, read-only, or the document's own validation script rejects
 /// the value.
 bool setValue(PdfDocument &document, int pageIndex, int objectNumber, const QString &value);
+
+/// Writes several selected values to a multi-select list box. Every value
+/// must be one of the field's options. Returns false for other field kinds.
+bool setValues(PdfDocument &document, int pageIndex, int objectNumber,
+               const QStringList &values);
+
+/// Field authoring properties. `maxLength` of 0 removes the limit; negative
+/// values are refused. These write the inheritable field dictionary entries,
+/// so they apply to every widget of the field.
+bool setMaxLength(PdfDocument &document, int pageIndex, int objectNumber, int maxLength);
+bool setRequired(PdfDocument &document, int pageIndex, int objectNumber, bool required);
+bool setReadOnly(PdfDocument &document, int pageIndex, int objectNumber, bool readOnly);
 
 /// The name of the "on" state of a checkbox or radio button, which is what
 /// `setValue` needs to tick it. Usually "Yes", but authors can pick anything.

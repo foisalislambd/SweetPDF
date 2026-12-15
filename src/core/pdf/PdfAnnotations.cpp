@@ -6,6 +6,7 @@
 #include "core/util/Logging.h"
 
 #include <QCoreApplication>
+#include <QStringList>
 
 #include <algorithm>
 
@@ -285,6 +286,12 @@ Annotation describe(fz_context *ctx, pdf_annot *annot, int pageIndex)
         pdf_obj *parent = pdf_dict_get(ctx, pdf_annot_obj(ctx, annot), PDF_NAME(IRT));
         if (parent)
             described.inReplyTo = pdf_to_num(ctx, parent);
+        if (pdf_obj *state = pdf_dict_gets(ctx, pdf_annot_obj(ctx, annot), "State")) {
+            if (const char *name = pdf_to_name(ctx, state))
+                described.state = QString::fromUtf8(name);
+        }
+        described.resolved = described.state == QStringLiteral("Completed")
+            || described.state == QStringLiteral("Accepted");
         const int flags = pdf_annot_flags(ctx, annot);
         described.print = (flags & 4) != 0;  // PDF_ANNOT_IS_PRINT
         described.hidden = (flags & 2) != 0; // PDF_ANNOT_IS_HIDDEN
@@ -512,6 +519,20 @@ int add(PdfDocument &document, const AnnotationSpec &spec)
                 pdf_dict_put(ctx, pdf_annot_obj(ctx, annot), PDF_NAME(RT), PDF_NAME(R));
             }
 
+            if (!spec.state.isEmpty()) {
+                const QByteArray stateName = spec.state.toUtf8();
+                pdf_obj *stateKey = pdf_new_name(ctx, "State");
+                pdf_obj *stateValue = pdf_new_name(ctx, stateName.constData());
+                pdf_dict_put_drop(ctx, pdf_annot_obj(ctx, annot), stateKey, stateValue);
+                pdf_drop_obj(ctx, stateKey);
+                pdf_obj *modelKey = pdf_new_name(ctx, "StateModel");
+                const bool marked = spec.state == QStringLiteral("Marked")
+                    || spec.state == QStringLiteral("Unmarked");
+                pdf_obj *modelValue = pdf_new_name(ctx, marked ? "Marked" : "Review");
+                pdf_dict_put_drop(ctx, pdf_annot_obj(ctx, annot), modelKey, modelValue);
+                pdf_drop_obj(ctx, modelKey);
+            }
+
             const int64_t now = QDateTime::currentSecsSinceEpoch();
             pdf_set_annot_creation_date(ctx, annot, now);
             pdf_set_annot_modification_date(ctx, annot, now);
@@ -683,6 +704,53 @@ bool setRect(PdfDocument &document, int pageIndex, int objectNumber, const QRect
             page->discardDisplayList();
     }
     return changed;
+}
+
+bool setState(PdfDocument &document, int pageIndex, int objectNumber, const QString &state)
+{
+    static const QStringList known = { QStringLiteral("Completed"),
+                                       QStringLiteral("Accepted"),
+                                       QStringLiteral("Rejected"),
+                                       QStringLiteral("Cancelled"),
+                                       QStringLiteral("None"),
+                                       QStringLiteral("Marked"),
+                                       QStringLiteral("Unmarked") };
+    if (!state.isEmpty() && !known.contains(state))
+        return false;
+    document.ensureStructure();
+    const bool changed = withAnnotation(
+        document, pageIndex, objectNumber, [&](fz_context *ctx, pdf_page *, pdf_annot *annot) {
+            pdf_obj *object = pdf_annot_obj(ctx, annot);
+            pdf_obj *stateKey = pdf_new_name(ctx, "State");
+            pdf_obj *modelKey = pdf_new_name(ctx, "StateModel");
+            if (state.isEmpty()) {
+                pdf_dict_del(ctx, object, stateKey);
+                pdf_dict_del(ctx, object, modelKey);
+            } else {
+                // /State without /StateModel is ignored by Acrobat: the
+                // model says which vocabulary the state belongs to.
+                const bool marked = state == QStringLiteral("Marked")
+                    || state == QStringLiteral("Unmarked");
+                pdf_dict_put_drop(ctx, object, stateKey,
+                                  pdf_new_name(ctx, state.toUtf8().constData()));
+                pdf_dict_put_drop(ctx, object, modelKey,
+                                  pdf_new_name(ctx, marked ? "Marked" : "Review"));
+            }
+            pdf_drop_obj(ctx, stateKey);
+            pdf_drop_obj(ctx, modelKey);
+            pdf_set_annot_modification_date(ctx, annot, QDateTime::currentSecsSinceEpoch());
+        });
+    if (changed) {
+        if (auto page = document.page(pageIndex))
+            page->discardDisplayList();
+    }
+    return changed;
+}
+
+bool setResolved(PdfDocument &document, int pageIndex, int objectNumber, bool resolved)
+{
+    return setState(document, pageIndex, objectNumber,
+                    resolved ? QStringLiteral("Completed") : QStringLiteral("None"));
 }
 
 bool hasPendingRedactions(const PdfDocument &document, int pageIndex)

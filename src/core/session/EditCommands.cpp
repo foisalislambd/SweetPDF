@@ -32,6 +32,7 @@ AnnotationSpec specFrom(const Annotation &annotation)
     spec.interiorColor = annotation.interiorColor;
     spec.fontSize = annotation.fontSize;
     spec.inReplyTo = annotation.inReplyTo;
+    spec.state = annotation.state;
     spec.print = annotation.print;
     spec.hidden = annotation.hidden;
     if ((annotation.type == AnnotationType::Polygon
@@ -177,6 +178,28 @@ bool SetFormValueCommand::mergeWith(const QUndoCommand *other)
 }
 
 // --- Move and description --------------------------------------------------
+
+AnnotationStateCommand::AnnotationStateCommand(DocumentSession *session, int pageIndex,
+                                               int objectNumber, QString oldState,
+                                               QString newState, const QString &text)
+    : QUndoCommand(text)
+    , m_session(session)
+    , m_pageIndex(pageIndex)
+    , m_objectNumber(objectNumber)
+    , m_oldState(std::move(oldState))
+    , m_newState(std::move(newState))
+{
+}
+
+void AnnotationStateCommand::redo()
+{
+    m_session->writeAnnotationState(m_pageIndex, m_objectNumber, m_newState);
+}
+
+void AnnotationStateCommand::undo()
+{
+    m_session->writeAnnotationState(m_pageIndex, m_objectNumber, m_oldState);
+}
 
 MoveAnnotationCommand::MoveAnnotationCommand(DocumentSession *session, int pageIndex,
                                              int objectNumber, QRectF before, QRectF after,

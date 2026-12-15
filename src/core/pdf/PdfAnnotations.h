@@ -67,6 +67,10 @@ struct Annotation
     QColor interiorColor; ///< Fill for Square/Circle/Polygon; invalid means none.
     qreal fontSize = 11.0; ///< FreeText size in points.
     int inReplyTo = 0;     ///< Object number this annotation replies to, or 0.
+    /// Review state from /State ("Completed", "Accepted", "Rejected",
+    /// "Cancelled", "None", "Marked", "Unmarked"); empty when unset.
+    QString state;
+    bool resolved = false; ///< True for Completed/Accepted review states.
     bool print = true;     ///< Annotation /F print flag.
     bool hidden = false;   ///< Annotation /F hidden flag.
     qreal opacity = 1.0;
@@ -102,6 +106,7 @@ struct AnnotationSpec
     QString iconName;               ///< Stamp icon name (Draft, Approved, …).
     /// Object number of the annotation this one replies to. 0 for a new comment.
     int inReplyTo = 0;
+    QString state; ///< Review state to store in /State; empty leaves it unset.
     bool print = true;   ///< Include when printing (annotation /F print flag).
     bool hidden = false; ///< Hidden on screen and in print (/F hidden flag).
 };
@@ -134,6 +139,15 @@ bool update(PdfDocument &document, int pageIndex, int objectNumber, const QColor
 
 /// Moves and resizes an existing annotation.
 bool setRect(PdfDocument &document, int pageIndex, int objectNumber, const QRectF &rect);
+
+/// Stores a review state (/State + /StateModel) on the annotation, the way
+/// Acrobat marks a comment thread resolved. `state` is one of Completed,
+/// Accepted, Rejected, Cancelled, None, Marked, Unmarked; empty clears it.
+/// Returns false for an unknown state or a missing annotation.
+bool setState(PdfDocument &document, int pageIndex, int objectNumber, const QString &state);
+
+/// Convenience for the common case: Completed when resolved, None otherwise.
+bool setResolved(PdfDocument &document, int pageIndex, int objectNumber, bool resolved);
 
 /// True when the page carries at least one redaction annotation waiting to be
 /// applied.

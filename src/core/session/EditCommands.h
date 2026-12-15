@@ -73,6 +73,24 @@ private:
     int m_mergeGeneration = 0; ///< Save-point barrier: never merge across a save.
 };
 
+/// Changes an annotation's review state (resolved or not).
+class AnnotationStateCommand : public QUndoCommand
+{
+public:
+    AnnotationStateCommand(DocumentSession *session, int pageIndex, int objectNumber,
+                           QString oldState, QString newState, const QString &text);
+
+    void redo() override;
+    void undo() override;
+
+private:
+    DocumentSession *m_session = nullptr;
+    int m_pageIndex = -1;
+    int m_objectNumber = 0;
+    QString m_oldState;
+    QString m_newState;
+};
+
 class MoveAnnotationCommand : public QUndoCommand
 {
 public:
