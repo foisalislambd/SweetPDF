@@ -49,6 +49,27 @@ Module detail: [`src/core/README.md`](../src/core/README.md),
 Text “editing” today redacts the old glyphs and places a FreeText replacement.
 True re-flow of existing font runs is on the roadmap.
 
+## Core APIs without a UI surface yet
+
+The audit waves added tested `core` APIs that the widgets do not expose yet.
+They are part of the document model, not user features, until a panel or
+dialog wires them up:
+
+- Attachment rename (`PdfDocument::renameEmbeddedFile`), comment resolved/review state
+  (`PdfAnnotations::setResolved`, session wrapper), layer locked flag
+  (`PdfDocument::setLayerLocked`).
+- Font listing (`PdfDocument::fonts`), document JavaScript listing/removal
+  (`javaScriptActions` and friends — listing only, nothing is executed).
+- Outline export/import as indented text (`exportOutline`/`importOutline`),
+  page crop-box read/write (`pageCropBox`/`setPageCropBox`).
+- Form-field property editors (required/read-only flags and field data in
+  `PdfForms`), cancellable whole-document search and word counting behind
+  the contents statistics.
+
+Wiring any of these up means: a session-level undoable wrapper where the
+document changes, a widget that reads state from the session, and a test in
+`sweetpdf_edit_test` for the core half.
+
 ## Libraries
 
 | Concern | Library |
