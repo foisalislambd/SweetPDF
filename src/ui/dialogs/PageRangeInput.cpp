@@ -1,5 +1,6 @@
 #include "ui/dialogs/PageRangeInput.h"
 
+#include <QRegularExpression>
 #include <QStringList>
 
 #include <algorithm>
@@ -12,19 +13,38 @@ QList<int> parsePageRange(const QString &text, int pageCount)
     if (pageCount <= 0)
         return pages;
 
-    const QString trimmed = text.trimmed();
-    if (trimmed.isEmpty() || trimmed.compare(QLatin1String("all"), Qt::CaseInsensitive) == 0) {
+    QString trimmed = text.trimmed();
+    // People paste ranges with typographic dashes; treat them as hyphens.
+    trimmed.replace(QChar(0x2013), QLatin1Char('-')).replace(QChar(0x2014), QLatin1Char('-'));
+    const QString lowered = trimmed.toLower();
+    if (trimmed.isEmpty() || lowered == QLatin1String("all") || lowered == QLatin1String("odd")
+        || lowered == QLatin1String("even")) {
         pages.reserve(pageCount);
-        for (int index = 0; index < pageCount; ++index)
+        for (int index = 0; index < pageCount; ++index) {
+            if (lowered == QLatin1String("odd") && index % 2 != 0)
+                continue;
+            if (lowered == QLatin1String("even") && index % 2 == 0)
+                continue;
             pages.append(index);
+        }
         return pages;
     }
 
-    const QStringList parts = trimmed.split(QLatin1Char(','), Qt::SkipEmptyParts);
+    const QStringList parts =
+        trimmed.split(QRegularExpression(QStringLiteral("[,;\\s]+")), Qt::SkipEmptyParts);
     for (const QString &part : parts) {
         const QString piece = part.trimmed();
         if (piece.isEmpty())
             continue;
+
+        const QString word = piece.toLower();
+        if (word == QLatin1String("odd") || word == QLatin1String("even")) {
+            for (int index = 0; index < pageCount; ++index) {
+                if ((word == QLatin1String("odd")) == (index % 2 == 0))
+                    pages.append(index);
+            }
+            continue;
+        }
 
         const int dash = piece.indexOf(QLatin1Char('-'), 1);
         if (dash < 0) {

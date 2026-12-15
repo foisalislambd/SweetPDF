@@ -71,6 +71,7 @@ Sidebar::Sidebar(QWidget *parent)
     collapse->setIcon(icon(QStringLiteral("chevron-left")));
     collapse->setIconSize(QSize(16, 16));
     collapse->setToolTip(tr("Hide panel"));
+    collapse->setAccessibleName(tr("Hide panel"));
     connect(collapse, &QToolButton::clicked, this, [this] { setPanelVisible(false); });
     headerLayout->addWidget(collapse);
     contentLayout->addWidget(header);
@@ -152,7 +153,9 @@ void Sidebar::addRailButton(Panel panel, const QString &iconName, const QString 
 
 bool Sidebar::isPanelVisible() const
 {
-    return m_content->isVisible();
+    // isVisible() is also false before the window is shown; isHidden() only
+    // reflects an explicit hide, which is what callers mean here.
+    return !m_content->isHidden();
 }
 
 int Sidebar::railWidth() const
@@ -178,7 +181,7 @@ void Sidebar::showPanel(Panel panel)
 
 void Sidebar::setPanelVisible(bool visible)
 {
-    if (visible == m_content->isVisible())
+    if (visible == isPanelVisible())
         return;
 
     m_content->setVisible(visible);

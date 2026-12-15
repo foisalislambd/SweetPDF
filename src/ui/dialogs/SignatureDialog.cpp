@@ -3,6 +3,7 @@
 #include "ui/theme/Theme.h"
 
 #include <QCheckBox>
+#include <QHBoxLayout>
 #include <QDialogButtonBox>
 #include <QFileDialog>
 #include <QFontDatabase>
@@ -58,9 +59,11 @@ QImage cropToInk(const QImage &source)
     int right = -1;
     int top = source.height();
     int bottom = -1;
-    for (int y = 0; y < source.height(); ++y) {
-        for (int x = 0; x < source.width(); ++x) {
-            if (qAlpha(source.pixel(x, y)) == 0)
+    const QImage argb = source.convertToFormat(QImage::Format_ARGB32);
+    for (int y = 0; y < argb.height(); ++y) {
+        const auto *line = reinterpret_cast<const QRgb *>(argb.constScanLine(y));
+        for (int x = 0; x < argb.width(); ++x) {
+            if (qAlpha(line[x]) == 0)
                 continue;
             left = qMin(left, x);
             right = qMax(right, x);
@@ -87,6 +90,8 @@ SignaturePad::SignaturePad(QWidget *parent)
 {
     setObjectName(QStringLiteral("SignaturePad"));
     setCursor(Qt::CrossCursor);
+    setAccessibleName(tr("Signature drawing area"));
+    setToolTip(tr("Draw your signature with the mouse or a pen"));
     setMouseTracking(false);
     setAttribute(Qt::WA_OpaquePaintEvent, false);
 }
@@ -94,6 +99,15 @@ SignaturePad::SignaturePad(QWidget *parent)
 void SignaturePad::clear()
 {
     m_strokes.clear();
+    update();
+    Q_EMIT changed();
+}
+
+void SignaturePad::undoStroke()
+{
+    if (m_strokes.isEmpty())
+        return;
+    m_strokes.removeLast();
     update();
     Q_EMIT changed();
 }
@@ -176,7 +190,7 @@ QImage SignaturePad::toImage(int height) const
     QPainter painter(&image);
     painter.setRenderHint(QPainter::Antialiasing);
     painter.scale(scale, scale);
-    QPen ink(QColor(0x10, 0x1B, 0x3A));
+    QPen ink(m_ink);
     ink.setWidthF(penWidth);
     ink.setCapStyle(Qt::RoundCap);
     ink.setJoinStyle(Qt::RoundJoin);
@@ -215,6 +229,10 @@ SignatureDialog::SignatureDialog(const QString &defaultName, QWidget *parent)
     drawLayout->setContentsMargins(0, 10, 0, 0);
     m_pad = new SignaturePad(drawPage);
     drawLayout->addWidget(m_pad, 1);
+    auto *undo = new QPushButton(tr("Undo stroke"), drawPage);
+    undo->setIcon(icon(QStringLiteral("undo")));
+    connect(undo, &QPushButton::clicked, m_pad, &SignaturePad::undoStroke);
+    drawLayout->addWidget(undo, 0, Qt::AlignRight);
     auto *clear = new QPushButton(tr("Clear"), drawPage);
     clear->setIcon(icon(QStringLiteral("trash")));
     connect(clear, &QPushButton::clicked, m_pad, &SignaturePad::clear);
@@ -258,6 +276,26 @@ SignatureDialog::SignatureDialog(const QString &defaultName, QWidget *parent)
     imageLayout->addWidget(choose, 0, Qt::AlignRight);
     m_tabs->addTab(imagePage, icon(QStringLiteral("add-image")), tr("Picture"));
 
+    auto *inkRow = new QHBoxLayout;
+    inkRow->addWidget(new QLabel(tr("Ink:"), this));
+    const struct {
+        const char *label;
+        QColor colour;
+    } inks[] = { { "Dark blue", QColor(0x10, 0x1B, 0x3A) }, { "Black", QColor(0x11, 0x11, 0x11) },
+                 { "Blue", QColor(0x1D, 0x4E, 0xD8) } };
+    for (const auto &ink : inks) {
+        auto *choice = new QPushButton(tr(ink.label), this);
+        choice->setCheckable(true);
+        choice->setAutoExclusive(true);
+        if (ink.colour == QColor(0x10, 0x1B, 0x3A))
+            choice->setChecked(true);
+        connect(choice, &QPushButton::clicked, this,
+                [this, colour = ink.colour] { m_pad->setInkColour(colour); });
+        inkRow->addWidget(choice);
+    }
+    inkRow->addStretch(1);
+    layout->addLayout(inkRow);
+
     m_allPages = new QCheckBox(tr("Place on every page"), this);
     layout->addWidget(m_allPages);
 
@@ -266,6 +304,16 @@ SignatureDialog::SignatureDialog(const QString &defaultName, QWidget *parent)
     connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
     layout->addWidget(buttons);
+
+    // Place stays disabled until the current tab actually holds a signature,
+    // instead of accepting and then doing nothing.
+    const auto validate = [this, buttons] {
+        buttons->button(QDialogButtonBox::Ok)->setEnabled(!signature().isNull());
+    };
+    connect(m_pad, &SignaturePad::changed, this, validate);
+    connect(m_typed, &QLineEdit::textChanged, this, validate);
+    connect(m_tabs, &QTabWidget::currentChanged, this, validate);
+    validate();
 }
 
 void SignatureDialog::loadFromFile()
@@ -281,6 +329,11 @@ void SignatureDialog::loadFromFile()
         m_preview->setText(tr("That file is not a picture SweetPDF can read."));
         return;
     }
+
+    // A phone photo can be tens of megapixels; the stamp needs a few hundred
+    // pixels, and the per-pixel keying below should not chew through all of it.
+    if (loaded.width() > 1600 || loaded.height() > 1600)
+        loaded = loaded.scaled(1600, 1600, Qt::KeepAspectRatio, Qt::SmoothTransformation);
 
     // Scans of signatures come on white paper; drop the white so only ink lands
     // on the page.
@@ -298,8 +351,13 @@ void SignatureDialog::loadFromFile()
     }
 
     m_loaded = cropToInk(keyed);
-    m_preview->setPixmap(QPixmap::fromImage(
-        m_loaded.scaledToHeight(80, Qt::SmoothTransformation)));
+    if (m_loaded.isNull())
+        m_preview->setText(tr("No signature ink found in that picture."));
+    else
+        m_preview->setPixmap(QPixmap::fromImage(
+            m_loaded.scaledToHeight(80, Qt::SmoothTransformation)));
+    if (auto *buttons = findChild<QDialogButtonBox *>())
+        buttons->button(QDialogButtonBox::Ok)->setEnabled(!signature().isNull());
 }
 
 QImage SignatureDialog::signature() const

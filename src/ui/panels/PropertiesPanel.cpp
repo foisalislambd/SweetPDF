@@ -5,7 +5,9 @@
 #include "core/session/DocumentSession.h"
 #include "ui/theme/Theme.h"
 
+#include <QApplication>
 #include <QButtonGroup>
+#include <QClipboard>
 #include <QColorDialog>
 #include <QFileInfo>
 #include <QDoubleSpinBox>
@@ -81,7 +83,9 @@ QString paperName(const QSizeF &points)
     } papers[] = {
         { "A3", 841.89, 1190.55 }, { "A4", 595.28, 841.89 }, { "A5", 419.53, 595.28 },
         { "Letter", 612.0, 792.0 }, { "Legal", 612.0, 1008.0 }, { "Tabloid", 792.0, 1224.0 },
-        { "Executive", 522.0, 756.0 },
+        { "Executive", 522.0, 756.0 }, { "A0", 2383.94, 3370.39 }, { "A1", 1683.78, 2383.94 },
+        { "A2", 1190.55, 1683.78 },   { "A6", 297.64, 419.53 },   { "B4", 708.66, 1000.63 },
+        { "B5", 498.9, 708.66 },
     };
 
     const qreal width = points.width();
@@ -102,9 +106,11 @@ QString millimetres(const QSizeF &points)
     if (points.isEmpty())
         return QStringLiteral("—");
     constexpr qreal millimetresPerPoint = 25.4 / 72.0;
-    return QStringLiteral("%1 × %2 mm")
+    return QStringLiteral("%1 × %2 mm (%3 × %4 in)")
         .arg(QString::number(points.width() * millimetresPerPoint, 'f', 1),
-             QString::number(points.height() * millimetresPerPoint, 'f', 1));
+             QString::number(points.height() * millimetresPerPoint, 'f', 1),
+             QString::number(points.width() / 72.0, 'f', 2),
+             QString::number(points.height() / 72.0, 'f', 2));
 }
 
 QString pointsLabel(const QSizeF &points)
@@ -286,6 +292,15 @@ PropertiesPanel::PropertiesPanel(QWidget *parent)
     m_permComment = addValue(securityForm, fileBody, tr("Comment"));
     m_permForm = addValue(securityForm, fileBody, tr("Fill forms"));
     m_permAssemble = addValue(securityForm, fileBody, tr("Assemble"));
+    auto *copyPath = new QPushButton(tr("Copy file path"), fileBody);
+    copyPath->setIcon(icon(QStringLiteral("copy")));
+    connect(copyPath, &QPushButton::clicked, this, [this] {
+        if (m_session && m_session->document() && !m_session->document()->filePath().isEmpty()) {
+            QApplication::clipboard()->setText(m_session->document()->filePath());
+            m_metaStatus->setText(tr("File path copied."));
+        }
+    });
+    fileColumn->addWidget(copyPath);
     fileColumn->addStretch(1);
     m_panes->addWidget(scrolling(fileBody, m_panes));
 
@@ -393,6 +408,11 @@ PropertiesPanel::PropertiesPanel(QWidget *parent)
         m_selOpacityValue->setText(tr("%1%").arg(value));
     });
     connect(m_selOpacity, &QSlider::sliderReleased, this, &PropertiesPanel::commitSelection);
+    // Keyboard adjustment never emits sliderReleased.
+    connect(m_selOpacity, &QSlider::valueChanged, this, [this](int) {
+        if (!m_selOpacity->isSliderDown())
+            commitSelection();
+    });
     selColumn->addWidget(m_selOpacity);
 
     auto *borderForm = makeForm();
@@ -408,6 +428,7 @@ PropertiesPanel::PropertiesPanel(QWidget *parent)
     const auto spin = [this](QDoubleSpinBox **target) {
         auto *box = new QDoubleSpinBox(m_selectionBody);
         box->setRange(-2000, 20000);
+        box->setKeyboardTracking(false);
         box->setDecimals(1);
         box->setSuffix(QStringLiteral(" pt"));
         *target = box;
@@ -429,6 +450,8 @@ PropertiesPanel::PropertiesPanel(QWidget *parent)
     place->addWidget(spin(&m_selW), 1, 1);
     place->addWidget(hCaption, 1, 2);
     place->addWidget(spin(&m_selH), 1, 3);
+    m_selW->setRange(1, 20000);
+    m_selH->setRange(1, 20000);
     selColumn->addLayout(place);
     const auto commitBox = [this] {
         if (!m_session || m_writing || m_selX->hasFocus() || m_selY->hasFocus() || m_selW->hasFocus()
@@ -591,7 +614,9 @@ void PropertiesPanel::commitSelection()
     const int page = m_session->selectedAnnotationPage();
     const int object = m_session->selectedAnnotation();
     for (const core::Annotation &annotation : m_session->annotationsOnPage(page)) {
-        if (annotation.objectNumber != object || !annotation.editable)
+        if (annotation.objectNumber != object)
+            continue;
+        if (!annotation.editable)
             return;
         const QString contents = m_selContents->toPlainText();
         const qreal opacity = m_selOpacity->value() / 100.0;
@@ -631,10 +656,13 @@ void PropertiesPanel::refresh()
 
     const core::DocumentInfo &info = document->info();
     const QFileInfo file(document->filePath());
-    setValue(m_fileName, orDash(file.fileName()));
-    setValue(m_location, orDash(file.absolutePath()));
+    const bool onDisk = !document->filePath().isEmpty();
+    setValue(m_fileName, onDisk ? orDash(file.fileName()) : tr("Untitled"));
+    setValue(m_location, onDisk ? orDash(file.absolutePath()) : tr("Not saved yet"));
     m_location->setToolTip(document->filePath());
-    setValue(m_fileSize, QLocale::system().formattedDataSize(info.fileSize));
+    setValue(m_fileSize,
+             info.fileSize > 0 ? QLocale::system().formattedDataSize(info.fileSize)
+                               : QStringLiteral("—"));
     setValue(m_format, orDash(info.format));
     setValue(m_pageCount, QString::number(document->pageCount()));
     setValue(m_saved, m_session->isModified() ? tr("Unsaved changes") : tr("Saved"));
@@ -645,6 +673,10 @@ void PropertiesPanel::refresh()
 
     const bool pdf = document->isPdf();
     m_metaEditors->setEnabled(pdf);
+    for (QLineEdit *editor : { m_title, m_author, m_subject, m_keywords })
+        editor->setEnabled(pdf);
+    if (pdf && m_metaStatus->text().startsWith(tr("This format")))
+        m_metaStatus->clear();
     setEditor(m_title, info.title);
     setEditor(m_author, info.author);
     setEditor(m_subject, info.subject);

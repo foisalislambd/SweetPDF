@@ -4,6 +4,8 @@
 
 #include <QWidget>
 
+class QLabel;
+class QLineEdit;
 class QListWidget;
 class QListWidgetItem;
 class QTimer;
@@ -41,6 +43,9 @@ private:
 
     sweet::core::DocumentSession *m_session = nullptr;
     QListWidget *m_list = nullptr;
+    QLineEdit *m_filter = nullptr;
+    QLabel *m_summary = nullptr;
+    QLabel *m_glyph = nullptr;
     QWidget *m_emptyState = nullptr;
     QTimer *m_rebuildTimer = nullptr;
 };

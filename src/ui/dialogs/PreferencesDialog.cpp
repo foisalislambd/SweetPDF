@@ -9,6 +9,7 @@
 #include <QGroupBox>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPushButton>
 #include <QSettings>
 #include <QVBoxLayout>
 
@@ -58,8 +59,10 @@ PreferencesDialog::PreferencesDialog(QWidget *parent)
 
     auto *identity = new QGroupBox(tr("You"), this);
     auto *identityForm = new QFormLayout(identity);
-    m_author = new QLineEdit(settings.value(authorKey(), qEnvironmentVariable("USER")).toString(),
-                             identity);
+    QString fallbackAuthor = qEnvironmentVariable("USER");
+    if (fallbackAuthor.isEmpty())
+        fallbackAuthor = qEnvironmentVariable("USERNAME"); // Windows
+    m_author = new QLineEdit(settings.value(authorKey(), fallbackAuthor).toString(), identity);
     m_author->setPlaceholderText(tr("Your name"));
     identityForm->addRow(tr("Comment author:"), m_author);
     auto *authorHint = new QLabel(tr("Written onto every comment, highlight and signature you "
@@ -99,7 +102,19 @@ PreferencesDialog::PreferencesDialog(QWidget *parent)
     behaviourLayout->addWidget(m_incrementalSave);
     layout->addWidget(behaviour);
 
-    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel
+                                             | QDialogButtonBox::RestoreDefaults,
+                                         this);
+    buttons->button(QDialogButtonBox::Ok)->setText(tr("Save"));
+    buttons->button(QDialogButtonBox::RestoreDefaults)->setText(tr("Restore defaults"));
+    connect(buttons->button(QDialogButtonBox::RestoreDefaults), &QPushButton::clicked, this,
+            [this] {
+                m_darkMode->setChecked(false);
+                m_defaultZoom->setCurrentIndex(
+                    qMax(0, m_defaultZoom->findData(QStringLiteral("fitWidth"))));
+                m_restoreSession->setChecked(true);
+                m_incrementalSave->setChecked(true);
+            });
     connect(buttons, &QDialogButtonBox::accepted, this, [this] {
         apply();
         accept();
@@ -116,6 +131,7 @@ void PreferencesDialog::apply()
     settings.setValue(defaultZoomKey(), m_defaultZoom->currentData().toString());
     settings.setValue(restoreSessionKey(), m_restoreSession->isChecked());
     settings.setValue(incrementalSaveKey(), m_incrementalSave->isChecked());
+    settings.sync();
 
     Theme::instance().setMode(m_darkMode->isChecked() ? ThemeMode::Dark : ThemeMode::Light);
 }

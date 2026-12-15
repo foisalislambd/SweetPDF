@@ -7,6 +7,7 @@
 #include <memory>
 
 class QLabel;
+class QPushButton;
 class QSpinBox;
 
 namespace sweet::ui {
@@ -26,6 +27,10 @@ private:
     std::shared_ptr<sweet::core::PdfDocument> m_left;
     std::shared_ptr<sweet::core::PdfDocument> m_right;
     QSpinBox *m_page = nullptr;
+    QPushButton *m_previous = nullptr;
+    QPushButton *m_next = nullptr;
+    QLabel *m_leftName = nullptr;
+    QLabel *m_rightName = nullptr;
     QLabel *m_leftView = nullptr;
     QLabel *m_rightView = nullptr;
     QLabel *m_status = nullptr;

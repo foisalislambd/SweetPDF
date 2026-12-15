@@ -6,6 +6,7 @@
 
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLineEdit>
 #include <QListWidget>
 #include <QLocale>
 #include <QPushButton>
@@ -31,6 +32,19 @@ AttachmentsPanel::AttachmentsPanel(QWidget *parent)
     m_summary->setWordWrap(true);
     pageLayout->addWidget(m_summary);
 
+    m_filter = new QLineEdit(page);
+    m_filter->setPlaceholderText(tr("Filter attachments…"));
+    m_filter->setClearButtonEnabled(true);
+    m_filter->setAccessibleName(tr("Filter attachments"));
+    pageLayout->addWidget(m_filter);
+    connect(m_filter, &QLineEdit::textChanged, this, [this](const QString &text) {
+        for (int row = 0; row < m_files->count(); ++row) {
+            QListWidgetItem *item = m_files->item(row);
+            item->setHidden(!text.isEmpty()
+                            && !item->text().contains(text, Qt::CaseInsensitive));
+        }
+    });
+
     m_files = new QListWidget(page);
     m_files->setFrameShape(QFrame::NoFrame);
     m_files->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -42,7 +56,9 @@ AttachmentsPanel::AttachmentsPanel(QWidget *parent)
     add->setIcon(icon(QStringLiteral("attachment")));
     connect(add, &QPushButton::clicked, this, &AttachmentsPanel::addRequested);
     auto *save = new QPushButton(tr("Save…"), page);
-    save->setIcon(icon(QStringLiteral("attachment")));
+    m_save = save;
+    save->setEnabled(false);
+    save->setIcon(icon(QStringLiteral("download")));
     connect(save, &QPushButton::clicked, this, [this] {
         const int row = m_files->currentRow();
         if (row < 0) {
@@ -53,6 +69,10 @@ AttachmentsPanel::AttachmentsPanel(QWidget *parent)
     });
     buttons->addWidget(add);
     buttons->addWidget(save);
+    connect(m_files, &QListWidget::currentRowChanged, this,
+            [this](int row) { m_save->setEnabled(row >= 0); });
+    connect(m_files, &QListWidget::itemDoubleClicked, this,
+            [this](QListWidgetItem *item) { Q_EMIT saveRequested(m_files->row(item)); });
     pageLayout->addLayout(buttons);
     m_stack->addWidget(page);
 
@@ -62,12 +82,17 @@ AttachmentsPanel::AttachmentsPanel(QWidget *parent)
     emptyLayout->setSpacing(10);
     emptyLayout->addStretch(1);
 
-    auto *glyph = new QLabel(empty);
-    glyph->setAlignment(Qt::AlignCenter);
-    glyph->setPixmap(Theme::instance()
-                         .icon(QStringLiteral("attachment"), Theme::instance().palette().textMuted)
-                         .pixmap(32, 32));
-    emptyLayout->addWidget(glyph);
+    m_glyph = new QLabel(empty);
+    m_glyph->setAlignment(Qt::AlignCenter);
+    const auto retint = [this] {
+        m_glyph->setPixmap(Theme::instance()
+                               .icon(QStringLiteral("attachment"),
+                                     Theme::instance().palette().textMuted)
+                               .pixmap(32, 32));
+    };
+    retint();
+    connect(&Theme::instance(), &Theme::changed, this, retint);
+    emptyLayout->addWidget(m_glyph);
 
     auto *heading = new QLabel(tr("No attachments"), empty);
     heading->setObjectName(QStringLiteral("PanelTitle"));
@@ -105,6 +130,7 @@ void AttachmentsPanel::setSession(core::DocumentSession *session)
 
 void AttachmentsPanel::rebuild()
 {
+    const int previousRow = m_files->currentRow();
     m_files->clear();
 
     QList<core::EmbeddedFile> files;
@@ -119,10 +145,20 @@ void AttachmentsPanel::rebuild()
             label += QStringLiteral("  ·  ") + locale.formattedDataSize(file.size);
         if (!file.mimeType.isEmpty())
             label += QStringLiteral("  ·  ") + file.mimeType;
-        m_files->addItem(label);
+        auto *item = new QListWidgetItem(label, m_files);
+        item->setToolTip(label);
     }
 
-    m_summary->setText(tr("%n embedded file(s)", nullptr, files.size()));
+    qint64 totalSize = 0;
+    for (const core::EmbeddedFile &file : files)
+        totalSize += qMax<qint64>(0, file.size);
+    m_summary->setText(files.isEmpty()
+                           ? tr("No embedded files")
+                           : tr("%n embedded file(s) · %1", nullptr, files.size())
+                                 .arg(locale.formattedDataSize(totalSize)));
+    if (previousRow >= 0 && previousRow < m_files->count())
+        m_files->setCurrentRow(previousRow);
+    m_filter->setVisible(files.size() > 6);
     m_stack->setCurrentIndex(files.isEmpty() ? 1 : 0);
 }
 

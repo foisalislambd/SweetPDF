@@ -4,6 +4,8 @@
 #include "ui/theme/Theme.h"
 
 #include <QCheckBox>
+#include <QEvent>
+#include <QMessageBox>
 #include <QComboBox>
 #include <QLabel>
 #include <QLineEdit>
@@ -65,6 +67,11 @@ FormsPanel::FormsPanel(QWidget *parent)
     connect(reset, &QPushButton::clicked, this, [this] {
         if (!m_session || !m_session->isLoaded())
             return;
+        if (QMessageBox::question(this, tr("Reset form"),
+                                  tr("Put every field back to its original value? "
+                                     "You can undo this."))
+            != QMessageBox::Yes)
+            return;
         QString error;
         const bool done = m_session->applyStructuralEdit(
             tr("Reset form"),
@@ -80,12 +87,17 @@ FormsPanel::FormsPanel(QWidget *parent)
     emptyLayout->setSpacing(10);
     emptyLayout->addStretch(1);
 
-    auto *glyph = new QLabel(m_emptyState);
-    glyph->setAlignment(Qt::AlignCenter);
-    glyph->setPixmap(Theme::instance()
-                         .icon(QStringLiteral("form"), Theme::instance().palette().textMuted)
-                         .pixmap(32, 32));
-    emptyLayout->addWidget(glyph);
+    m_glyph = new QLabel(m_emptyState);
+    m_glyph->setAlignment(Qt::AlignCenter);
+    const auto retint = [this] {
+        m_glyph->setPixmap(Theme::instance()
+                               .icon(QStringLiteral("form"),
+                                     Theme::instance().palette().textMuted)
+                               .pixmap(32, 32));
+    };
+    retint();
+    connect(&Theme::instance(), &Theme::changed, this, retint);
+    emptyLayout->addWidget(m_glyph);
 
     auto *heading = new QLabel(tr("No form fields"), m_emptyState);
     heading->setObjectName(QStringLiteral("PanelTitle"));
@@ -152,6 +164,8 @@ void FormsPanel::rebuild()
         fields = core::forms::all(*m_session->document());
 
     int lastPage = -1;
+    int filled = 0;
+    int requiredEmpty = 0;
     for (const core::FormField &field : fields) {
         if (field.type == core::FieldType::PushButton || field.type == core::FieldType::Unknown)
             continue;
@@ -165,10 +179,39 @@ void FormsPanel::rebuild()
 
         addRow(field);
         ++m_fieldCount;
+        const bool hasValue = !field.value.trimmed().isEmpty()
+            && field.value != QStringLiteral("Off");
+        filled += hasValue ? 1 : 0;
+        requiredEmpty += (field.required && !hasValue) ? 1 : 0;
     }
 
-    m_summary->setText(tr("%n field(s) to fill in", nullptr, m_fieldCount));
+    QString summary = tr("%1 of %n field(s) filled in", nullptr, m_fieldCount).arg(filled);
+    if (requiredEmpty > 0)
+        summary += tr(" · %n required still empty", nullptr, requiredEmpty);
+    m_summary->setText(summary);
     m_stack->setCurrentIndex(m_fieldCount == 0 ? 1 : 0);
+}
+
+bool FormsPanel::eventFilter(QObject *watched, QEvent *event)
+{
+    if (event->type() == QEvent::FocusIn && watched->isWidgetType()) {
+        const int page = watched->property("sweetFieldPage").toInt();
+        const int object = watched->property("sweetFieldObject").toInt();
+        if (object != 0)
+            Q_EMIT fieldActivated(page, object);
+    }
+    if (event->type() == QEvent::FocusOut && watched->property("sweetMultilineField").toBool()) {
+        if (auto *edit = qobject_cast<QPlainTextEdit *>(watched)) {
+            const int page = edit->property("sweetFieldPage").toInt();
+            const int object = edit->property("sweetFieldObject").toInt();
+            if (m_session && object != 0) {
+                m_writing = true;
+                m_session->setFormValue(page, object, edit->toPlainText());
+                m_writing = false;
+            }
+        }
+    }
+    return QWidget::eventFilter(watched, event);
 }
 
 void FormsPanel::addRow(const core::FormField &field)
@@ -194,13 +237,23 @@ void FormsPanel::addRow(const core::FormField &field)
         Q_EMIT fieldActivated(pageIndex, objectNumber);
     };
 
+    QLabel *caption = nullptr;
     if (field.type != core::FieldType::Checkbox && field.type != core::FieldType::RadioButton) {
-        auto *caption = new QLabel(captionFor(field), row);
+        caption = new QLabel(captionFor(field), row);
         caption->setWordWrap(true);
         if (field.required)
             caption->setText(caption->text() + QStringLiteral(" *"));
         layout->addWidget(caption);
     }
+    const auto wireEditor = [this, caption, announce, &field](QWidget *editor) {
+        editor->setAccessibleName(captionFor(field));
+        if (caption)
+            caption->setBuddy(editor);
+        editor->installEventFilter(this);
+        editor->setProperty("sweetFieldPage", field.pageIndex);
+        editor->setProperty("sweetFieldObject", field.objectNumber);
+        Q_UNUSED(announce);
+    };
 
     switch (field.type) {
     case core::FieldType::Checkbox:
@@ -215,6 +268,7 @@ void FormsPanel::addRow(const core::FormField &field)
             commit(checked ? onState : QStringLiteral("Off"));
         });
         connect(box, &QCheckBox::clicked, row, announce);
+        box->setAccessibleName(captionFor(field));
         layout->addWidget(box);
         break;
     }
@@ -222,11 +276,14 @@ void FormsPanel::addRow(const core::FormField &field)
     case core::FieldType::ListBox: {
         auto *combo = new QComboBox(row);
         combo->addItems(field.options);
+        if (!field.value.isEmpty() && combo->findText(field.value) < 0)
+            combo->addItem(field.value);
         combo->setEditable(field.type == core::FieldType::ComboBox && !field.readOnly
                            && field.options.isEmpty());
         combo->setCurrentText(field.value);
         combo->setEnabled(!field.readOnly);
         connect(combo, &QComboBox::currentTextChanged, row, commit);
+        wireEditor(combo);
         layout->addWidget(combo);
         break;
     }
@@ -235,10 +292,11 @@ void FormsPanel::addRow(const core::FormField &field)
             auto *edit = new QPlainTextEdit(field.value, row);
             edit->setFixedHeight(72);
             edit->setReadOnly(field.readOnly);
-            // Multi-line text is committed when focus leaves, not per keystroke.
-            connect(edit, &QPlainTextEdit::textChanged, row, [edit, commit] {
-                commit(edit->toPlainText());
-            });
+            edit->setPlaceholderText(field.required ? tr("Required") : QString());
+            // Multi-line text is committed when focus leaves (see eventFilter),
+            // not per keystroke: one undo step per edit, not per character.
+            edit->setProperty("sweetMultilineField", true);
+            wireEditor(edit);
             layout->addWidget(edit);
         } else {
             auto *edit = new QLineEdit(field.value, row);
@@ -247,6 +305,7 @@ void FormsPanel::addRow(const core::FormField &field)
             connect(edit, &QLineEdit::editingFinished, row, [edit, commit] {
                 commit(edit->text());
             });
+            wireEditor(edit);
             layout->addWidget(edit);
         }
         break;

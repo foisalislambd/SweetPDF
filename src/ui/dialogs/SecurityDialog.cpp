@@ -10,6 +10,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QStringList>
 #include <QVBoxLayout>
 
 namespace sweet::ui {
@@ -59,6 +60,14 @@ SecurityDialog::SecurityDialog(const core::DocumentPermissions &current, bool al
     m_strength->addItem(tr("AES 256-bit (Acrobat 9 and later)"));
     m_strength->addItem(tr("AES 128-bit (Acrobat 7 and later)"));
     passwordForm->addRow(tr("Encryption:"), m_strength);
+    auto *show = new QCheckBox(tr("Show passwords"), passwords);
+    connect(show, &QCheckBox::toggled, this, [this](bool visible) {
+        const QLineEdit::EchoMode mode = visible ? QLineEdit::Normal : QLineEdit::Password;
+        m_userPassword->setEchoMode(mode);
+        m_userConfirm->setEchoMode(mode);
+        m_ownerPassword->setEchoMode(mode);
+    });
+    passwordForm->addRow(QString(), show);
     layout->addWidget(passwords);
 
     auto *permissions = new QGroupBox(tr("Allow the reader to"), this);
@@ -96,36 +105,43 @@ SecurityDialog::SecurityDialog(const core::DocumentPermissions &current, bool al
         passwords->setEnabled(on);
         permissions->setEnabled(on);
         updateWarning();
+        const bool tooLong = m_userPassword->text().toUtf8().size() > 127
+            || m_ownerPassword->text().toUtf8().size() > 127;
         buttons->button(QDialogButtonBox::Save)
-            ->setEnabled(!on || m_userPassword->text() == m_userConfirm->text());
+            ->setEnabled(!on || (m_userPassword->text() == m_userConfirm->text() && !tooLong));
     };
     connect(m_encrypt, &QCheckBox::toggled, this, refresh);
     connect(m_userPassword, &QLineEdit::textChanged, this, refresh);
     connect(m_userConfirm, &QLineEdit::textChanged, this, refresh);
-
-    if (alreadyEncrypted) {
-        m_warning->setText(tr("This document is already encrypted. Saving replaces its existing "
-                              "protection."));
-    }
+    connect(m_ownerPassword, &QLineEdit::textChanged, this, refresh);
+    m_alreadyEncrypted = alreadyEncrypted;
     refresh();
 }
 
 void SecurityDialog::updateWarning()
 {
+    QStringList notes;
+    if (m_alreadyEncrypted)
+        notes << tr("This document is already encrypted. Saving replaces its existing protection.");
     if (!m_encrypt->isChecked()) {
-        m_warning->setText(tr("The saved copy will have no encryption and no restrictions."));
-        return;
+        notes << tr("The saved copy will have no encryption and no restrictions.");
+    } else if (m_userPassword->text() != m_userConfirm->text()) {
+        notes << tr("The two passwords do not match.");
+    } else if (m_userPassword->text().toUtf8().size() > 127
+               || m_ownerPassword->text().toUtf8().size() > 127) {
+        notes << tr("Passwords are limited to 127 bytes; shorten one of them.");
+    } else if (!m_userPassword->text().isEmpty()
+               && m_userPassword->text() == m_ownerPassword->text()) {
+        notes << tr("The open and permissions passwords are the same, so anyone who can open "
+                    "the file can also lift the restrictions. Make them different.");
+    } else if (m_userPassword->text().isEmpty() && m_ownerPassword->text().isEmpty()) {
+        notes << tr("Without an owner password the restrictions can be lifted by any PDF tool. "
+                    "Set one to make them stick.");
+    } else if (!m_userPassword->text().isEmpty() && m_userPassword->text().size() < 8) {
+        notes << tr("A longer open password is harder to guess; eight characters or more is a "
+                    "good start.");
     }
-    if (m_userPassword->text() != m_userConfirm->text()) {
-        m_warning->setText(tr("The two passwords do not match."));
-        return;
-    }
-    if (m_userPassword->text().isEmpty() && m_ownerPassword->text().isEmpty()) {
-        m_warning->setText(tr("Without an owner password the restrictions can be lifted by any "
-                              "PDF tool. Set one to make them stick."));
-        return;
-    }
-    m_warning->clear();
+    m_warning->setText(notes.join(QStringLiteral(" ")));
 }
 
 core::SaveOptions SecurityDialog::options() const

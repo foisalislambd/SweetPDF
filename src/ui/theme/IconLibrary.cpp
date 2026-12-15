@@ -335,6 +335,11 @@ const QHash<QString, QString> &bodies()
           QStringLiteral("<path d='M16 6l-6 6 6 6'/><path d='M7.4 6v12'/>") },
         { QStringLiteral("last-page"),
           QStringLiteral("<path d='M8 6l6 6-6 6'/><path d='M16.6 6v12'/>") },
+        { QStringLiteral("download"),
+          QStringLiteral("<path d='M12 3.6v9.8'/><path d='M8.4 9.8 12 13.4l3.6-3.6'/>"
+                         "<path d='M4.6 14v4.4a1.6 1.6 0 0 0 1.6 1.6h11.6a1.6 1.6 0 0 0 1.6-1.6V14'/>") },
+        { QStringLiteral("filter"),
+          QStringLiteral("<path d='M4 5h16l-6.2 7.2V19l-3.6-2v-4.8Z' fill='@F'/>") },
         { QStringLiteral("more"),
           QStringLiteral("<circle cx='5.6' cy='12' r='1.3'/><circle cx='12' cy='12' r='1.3'/>"
                          "<circle cx='18.4' cy='12' r='1.3'/>") },

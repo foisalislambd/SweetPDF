@@ -8,11 +8,14 @@
 #include <QMenu>
 #include <QPainter>
 #include <QPainterPath>
+#include <QItemSelectionModel>
 #include <QScrollBar>
+#include <QShortcut>
 #include <QStyledItemDelegate>
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <functional>
 
 namespace sweet::ui {
 namespace {
@@ -30,7 +33,8 @@ int scaledHeight(const QSizeF &pageSize)
 {
     if (pageSize.width() <= 0.0)
         return thumbnailWidth;
-    return qMax(24, qRound(thumbnailWidth * pageSize.height() / pageSize.width()));
+    // Cap very tall pages (banners, receipts) so one item cannot fill the panel.
+    return qBound(24, qRound(thumbnailWidth * pageSize.height() / pageSize.width()), 220);
 }
 
 /// Paints each entry as a small page: shadow, rounded bitmap, page number, and
@@ -143,6 +147,9 @@ ThumbnailPanel::ThumbnailPanel(QWidget *parent)
     connect(&Theme::instance(), &Theme::changed, this, [this] { m_list->viewport()->update(); });
     connect(m_list, &QListWidget::customContextMenuRequested, this,
             &ThumbnailPanel::showContextMenu);
+    auto *deleteShortcut = new QShortcut(QKeySequence::Delete, m_list);
+    deleteShortcut->setContext(Qt::WidgetShortcut);
+    connect(deleteShortcut, &QShortcut::activated, this, &ThumbnailPanel::deleteSelection);
     connect(m_list->model(), &QAbstractItemModel::rowsMoved, this,
             [this](const QModelIndex &, int start, int end, const QModelIndex &, int destination) {
                 applyReorder(start, end, destination);
@@ -243,11 +250,36 @@ void ThumbnailPanel::showContextMenu(const QPoint &at)
                                     &ThumbnailPanel::deleteSelection);
     remove->setEnabled(count < m_session->pageCount());
 
+    menu.addSeparator();
+    const auto selectWhere = [this](const std::function<bool(int)> &keep) {
+        m_syncing = true;
+        for (int row = 0; row < m_list->count(); ++row)
+            m_list->item(row)->setSelected(keep(row));
+        m_syncing = false;
+    };
+    menu.addAction(tr("Select all pages"), this, [selectWhere] {
+        selectWhere([](int) { return true; });
+    });
+    menu.addAction(tr("Select odd pages"), this, [selectWhere] {
+        selectWhere([](int row) { return row % 2 == 0; });
+    });
+    menu.addAction(tr("Select even pages"), this, [selectWhere] {
+        selectWhere([](int row) { return row % 2 == 1; });
+    });
+    menu.addAction(tr("Invert selection"), this, [this, selectWhere] {
+        QList<bool> was;
+        for (int row = 0; row < m_list->count(); ++row)
+            was.append(m_list->item(row)->isSelected());
+        selectWhere([was](int row) { return !was.value(row); });
+    });
+
     menu.exec(m_list->viewport()->mapToGlobal(at));
 }
 
 void ThumbnailPanel::rotateSelection(int degrees)
 {
+    if (!m_session || !m_session->isLoaded())
+        return;
     const QList<int> pages = selectedPages();
     if (pages.isEmpty())
         return;
@@ -266,6 +298,8 @@ void ThumbnailPanel::rotateSelection(int degrees)
 
 void ThumbnailPanel::deleteSelection()
 {
+    if (!m_session || !m_session->isLoaded())
+        return;
     const QList<int> pages = selectedPages();
     if (pages.isEmpty() || pages.size() >= m_session->pageCount())
         return;
@@ -282,6 +316,8 @@ void ThumbnailPanel::deleteSelection()
 
 void ThumbnailPanel::duplicateSelection()
 {
+    if (!m_session || !m_session->isLoaded())
+        return;
     const QList<int> pages = selectedPages();
     if (pages.isEmpty())
         return;
@@ -302,6 +338,9 @@ void ThumbnailPanel::duplicateSelection()
 
 void ThumbnailPanel::insertBlank(int atPage)
 {
+    if (!m_session || !m_session->isLoaded())
+        return;
+    atPage = qBound(0, atPage, m_session->pageCount());
     const QSizeF size = m_session->document()
         ? m_session->document()->pageSizePoints(qMax(0, atPage - 1))
         : QSizeF(612, 792);
@@ -343,6 +382,14 @@ void ThumbnailPanel::setSession(core::DocumentSession *session)
 
 void ThumbnailPanel::rebuild()
 {
+    const QList<int> previouslySelected = [&] {
+        QList<int> rows;
+        for (QListWidgetItem *item : m_list->selectedItems())
+            rows.append(m_list->row(item));
+        return rows;
+    }();
+    const int scrollValue = m_list->verticalScrollBar()->value();
+
     m_syncing = true;
     m_list->clear();
     m_scales.clear();
@@ -369,6 +416,16 @@ void ThumbnailPanel::rebuild()
 
     m_syncing = false;
     syncSelection(m_session->currentPage());
+    // Restore a multi-page selection the rebuild would otherwise drop, when it
+    // still fits the document.
+    if (previouslySelected.size() > 1
+        && previouslySelected.last() < m_list->count()) {
+        m_syncing = true;
+        for (int row : previouslySelected)
+            m_list->item(row)->setSelected(true);
+        m_syncing = false;
+    }
+    m_list->verticalScrollBar()->setValue(scrollValue);
     requestVisibleThumbnails();
 }
 
@@ -377,12 +434,19 @@ void ThumbnailPanel::requestVisibleThumbnails()
     if (!m_session || !m_session->document())
         return;
 
-    // A generous margin above and below keeps scrolling ahead of the user.
-    const QRect viewportRect = m_list->viewport()->rect().adjusted(0, -500, 0, 500);
-    for (int index = 0; index < m_list->count(); ++index) {
-        const QListWidgetItem *item = m_list->item(index);
-        if (!viewportRect.intersects(m_list->visualItemRect(item)))
-            continue;
+    // Only the rows near the viewport, found by position rather than by
+    // measuring every item: on a thousand-page document the old loop ran on
+    // every scroll tick.
+    const QRect viewport = m_list->viewport()->rect();
+    int first = m_list->indexAt(QPoint(viewport.center().x(), viewport.top())).row();
+    int last = m_list->indexAt(QPoint(viewport.center().x(), viewport.bottom() - 1)).row();
+    if (first < 0)
+        first = 0;
+    if (last < 0)
+        last = m_list->count() - 1;
+    first = qMax(0, first - 6);
+    last = qMin(m_list->count() - 1, last + 6);
+    for (int index = first; index <= last; ++index) {
         m_session->renderQueue()->request(index, m_scales.value(index, 0.2),
                                          m_session->rotation(),
                                          core::RenderPriority::Thumbnail);
@@ -395,6 +459,8 @@ void ThumbnailPanel::onRendered(const core::RenderKey &key, const QImage &image)
         return;
     if (key.scaleMilli != core::RenderKey::quantise(m_scales.value(key.pageIndex, -1.0)))
         return; // A canvas-sized bitmap, not the thumbnail we asked for.
+    if (!m_session || key.rotation != ((m_session->rotation() % 360) + 360) % 360)
+        return; // Rendered before the view rotated.
 
     m_list->item(key.pageIndex)->setData(thumbnailRole, QPixmap::fromImage(image));
 }
@@ -405,7 +471,14 @@ void ThumbnailPanel::syncSelection(int pageIndex)
         return;
 
     m_syncing = true;
-    m_list->setCurrentRow(pageIndex);
+    if (m_list->item(pageIndex)->isSelected() && m_list->selectedItems().size() > 1) {
+        // Part of a multi-page selection: move the current row without
+        // collapsing the selection the user is building for a page operation.
+        m_list->selectionModel()->setCurrentIndex(
+            m_list->model()->index(pageIndex, 0), QItemSelectionModel::NoUpdate);
+    } else {
+        m_list->setCurrentRow(pageIndex);
+    }
     m_list->scrollToItem(m_list->item(pageIndex), QAbstractItemView::EnsureVisible);
     m_syncing = false;
     requestVisibleThumbnails();
