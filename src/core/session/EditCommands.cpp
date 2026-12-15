@@ -177,6 +177,63 @@ bool SetFormValueCommand::mergeWith(const QUndoCommand *other)
     return true;
 }
 
+SetFormPropertyCommand::SetFormPropertyCommand(DocumentSession *session, int pageIndex,
+                                               int objectNumber, FormProperty property,
+                                               int oldValue, int newValue, const QString &text,
+                                               int mergeGeneration)
+    : QUndoCommand(text)
+    , m_session(session)
+    , m_pageIndex(pageIndex)
+    , m_objectNumber(objectNumber)
+    , m_property(property)
+    , m_oldValue(oldValue)
+    , m_newValue(newValue)
+    , m_mergeGeneration(mergeGeneration)
+{
+}
+
+void SetFormPropertyCommand::apply(int value)
+{
+    switch (m_property) {
+    case FormProperty::MaxLength:
+        m_session->writeFormMaxLength(m_pageIndex, m_objectNumber, value);
+        break;
+    case FormProperty::Required:
+        m_session->writeFormRequired(m_pageIndex, m_objectNumber, value != 0);
+        break;
+    case FormProperty::ReadOnly:
+        m_session->writeFormReadOnly(m_pageIndex, m_objectNumber, value != 0);
+        break;
+    case FormProperty::EditableCombo:
+        m_session->writeFormEditableCombo(m_pageIndex, m_objectNumber, value != 0);
+        break;
+    case FormProperty::MultiSelect:
+        m_session->writeFormMultiSelect(m_pageIndex, m_objectNumber, value != 0);
+        break;
+    }
+}
+
+void SetFormPropertyCommand::redo()
+{
+    apply(m_newValue);
+}
+
+void SetFormPropertyCommand::undo()
+{
+    apply(m_oldValue);
+}
+
+bool SetFormPropertyCommand::mergeWith(const QUndoCommand *other)
+{
+    const auto *next = static_cast<const SetFormPropertyCommand *>(other);
+    if (next->m_pageIndex != m_pageIndex || next->m_objectNumber != m_objectNumber
+        || next->m_property != m_property || next->m_mergeGeneration != m_mergeGeneration)
+        return false;
+
+    m_newValue = next->m_newValue;
+    return true;
+}
+
 // --- Move and description --------------------------------------------------
 
 AnnotationStateCommand::AnnotationStateCommand(DocumentSession *session, int pageIndex,
@@ -199,6 +256,30 @@ void AnnotationStateCommand::redo()
 void AnnotationStateCommand::undo()
 {
     m_session->writeAnnotationState(m_pageIndex, m_objectNumber, m_oldState);
+}
+
+AnnotationFlagsCommand::AnnotationFlagsCommand(DocumentSession *session, int pageIndex,
+                                               int objectNumber, bool oldPrint, bool oldHidden,
+                                               bool newPrint, bool newHidden, const QString &text)
+    : QUndoCommand(text)
+    , m_session(session)
+    , m_pageIndex(pageIndex)
+    , m_objectNumber(objectNumber)
+    , m_oldPrint(oldPrint)
+    , m_oldHidden(oldHidden)
+    , m_newPrint(newPrint)
+    , m_newHidden(newHidden)
+{
+}
+
+void AnnotationFlagsCommand::redo()
+{
+    m_session->writeAnnotationFlags(m_pageIndex, m_objectNumber, m_newPrint, m_newHidden);
+}
+
+void AnnotationFlagsCommand::undo()
+{
+    m_session->writeAnnotationFlags(m_pageIndex, m_objectNumber, m_oldPrint, m_oldHidden);
 }
 
 MoveAnnotationCommand::MoveAnnotationCommand(DocumentSession *session, int pageIndex,

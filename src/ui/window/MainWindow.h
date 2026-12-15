@@ -88,6 +88,12 @@ public Q_SLOTS:
     void removeAllLinks();
     void exportComments();
     void showDocumentStats();
+    void showFonts();
+    void manageJavaScript();
+    void exportOutline();
+    void importOutline();
+    void showWordCount();
+    void countMatches();
     void reloadDocument();
     void revealDocument();
     void goToPage();
@@ -109,6 +115,7 @@ public Q_SLOTS:
     void replaceAllText();
     void addHeaderFooter();
     void cropCurrentPage();
+    void editCropBox();
     void resizePages();
     void deskewPages();
     void insertScannedPages();
@@ -246,6 +253,9 @@ private:
     /// re-point (and rebuild) every panel.
     QObject *m_panelSession = nullptr;
 
+    /// True while runWithProgress is pumping events, so a second long job
+    /// (or closing the window) cannot interleave with the running one.
+    bool m_progressRunning = false;
     LayoutMode m_layoutMode = LayoutMode::Comfortable;
     bool m_layoutModeReady = false;
 };

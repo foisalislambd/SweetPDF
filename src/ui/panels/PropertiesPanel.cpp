@@ -584,8 +584,30 @@ PropertiesPanel::PropertiesPanel(QWidget *parent)
     auto *borderForm = makeForm();
     selColumn->addLayout(borderForm);
     m_selBorder = addValue(borderForm, m_selectionBody, tr("Border"));
-    m_selPrint = addValue(borderForm, m_selectionBody, tr("Printing"));
-    m_selHidden = addValue(borderForm, m_selectionBody, tr("Visibility"));
+
+    // Print/hidden are the annotation /F flags; toggling either is one
+    // undoable session edit, and refresh() re-reads them from the document.
+    m_selPrint = new QCheckBox(tr("Print"), m_selectionBody);
+    m_selPrint->setAccessibleName(tr("Print annotation with the page"));
+    m_selPrint->setToolTip(tr("Print this annotation with the page"));
+    selColumn->addWidget(m_selPrint);
+    m_selHidden = new QCheckBox(tr("Hidden"), m_selectionBody);
+    m_selHidden->setAccessibleName(tr("Hide annotation on screen and in print"));
+    m_selHidden->setToolTip(tr("Hide this annotation on screen and in print"));
+    selColumn->addWidget(m_selHidden);
+    const auto commitFlags = [this] {
+        if (m_writing || !m_session || m_session->selectedAnnotation() == 0)
+            return;
+        m_writing = true;
+        const bool changed = m_session->setAnnotationFlags(
+            m_session->selectedAnnotationPage(), m_session->selectedAnnotation(),
+            m_selPrint->isChecked(), m_selHidden->isChecked());
+        m_writing = false;
+        if (!changed)
+            refresh(); // Refused (read-only kind): put the ticks back.
+    };
+    connect(m_selPrint, &QCheckBox::toggled, this, commitFlags);
+    connect(m_selHidden, &QCheckBox::toggled, this, commitFlags);
 
     auto *placeCaption = new QLabel(tr("POSITION (PT)"), m_selectionBody);
     placeCaption->setObjectName(QStringLiteral("SectionLabel"));
@@ -1203,11 +1225,15 @@ void PropertiesPanel::refresh()
         detail = tr("Line");
     setValue(m_selExtra, detail);
     setValue(m_selBorder, tr("%1 pt").arg(selected.borderWidth, 0, 'f', 1));
-    // Read-only here: core can create annotations with these flags but has no
-    // undoable way to change them on an existing one yet.
-    setValue(m_selPrint, selected.print ? tr("Printed with the page") : tr("Not printed"));
-    setValue(m_selHidden, selected.hidden ? tr("Hidden on screen and in print")
-                                          : tr("Shown on screen"));
+    {
+        // Blocked: refresh reflects the document, it is not a user toggle.
+        const QSignalBlocker blockPrint(m_selPrint);
+        const QSignalBlocker blockHidden(m_selHidden);
+        m_selPrint->setChecked(selected.print);
+        m_selHidden->setChecked(selected.hidden);
+    }
+    m_selPrint->setEnabled(selected.editable);
+    m_selHidden->setEnabled(selected.editable);
     if (!m_selX->hasFocus() && !m_selY->hasFocus() && !m_selW->hasFocus() && !m_selH->hasFocus()) {
         const QSignalBlocker blockX(m_selX);
         const QSignalBlocker blockY(m_selY);

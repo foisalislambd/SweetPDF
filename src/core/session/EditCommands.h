@@ -91,6 +91,27 @@ private:
     QString m_newState;
 };
 
+/// Changes an annotation's print/hidden flags (/F).
+class AnnotationFlagsCommand : public QUndoCommand
+{
+public:
+    AnnotationFlagsCommand(DocumentSession *session, int pageIndex, int objectNumber,
+                           bool oldPrint, bool oldHidden, bool newPrint, bool newHidden,
+                           const QString &text);
+
+    void redo() override;
+    void undo() override;
+
+private:
+    DocumentSession *m_session = nullptr;
+    int m_pageIndex = -1;
+    int m_objectNumber = 0;
+    bool m_oldPrint = true;
+    bool m_oldHidden = false;
+    bool m_newPrint = true;
+    bool m_newHidden = false;
+};
+
 class MoveAnnotationCommand : public QUndoCommand
 {
 public:
@@ -151,6 +172,39 @@ private:
     QString m_oldValue;
     QString m_newValue;
     int m_mergeGeneration = 0;
+};
+
+/// Which authoring property of a form field a command rewrites.
+enum class FormProperty { MaxLength, Required, ReadOnly, EditableCombo, MultiSelect };
+
+/// Changes one authoring property (length limit, required, read-only) of a
+/// form field. The core setters are symmetric - writing the old value back
+/// restores the field exactly - so undo needs no document snapshot, unlike a
+/// structural edit. Values travel as ints; the flags use 0 and 1. Consecutive
+/// edits of the same property merge, so stepping a spin box is one undo step.
+class SetFormPropertyCommand : public QUndoCommand
+{
+public:
+    SetFormPropertyCommand(DocumentSession *session, int pageIndex, int objectNumber,
+                           FormProperty property, int oldValue, int newValue,
+                           const QString &text, int mergeGeneration = 0);
+
+    void redo() override;
+    void undo() override;
+
+    int id() const override { return 0x5A14; }
+    bool mergeWith(const QUndoCommand *other) override;
+
+private:
+    void apply(int value);
+
+    DocumentSession *m_session = nullptr;
+    int m_pageIndex = -1;
+    int m_objectNumber = 0;
+    FormProperty m_property = FormProperty::Required;
+    int m_oldValue = 0;
+    int m_newValue = 0;
+    int m_mergeGeneration = 0; ///< Save-point barrier: never merge across a save.
 };
 
 /// Anything that changes the page tree: pages inserted, deleted, reordered,

@@ -158,8 +158,8 @@ private:
     QSlider *m_selOpacity = nullptr;
     QLabel *m_selOpacityValue = nullptr;
     QLabel *m_selBorder = nullptr;
-    QLabel *m_selPrint = nullptr;
-    QLabel *m_selHidden = nullptr;
+    QCheckBox *m_selPrint = nullptr;
+    QCheckBox *m_selHidden = nullptr;
     QDoubleSpinBox *m_selX = nullptr;
     QDoubleSpinBox *m_selY = nullptr;
     QDoubleSpinBox *m_selW = nullptr;

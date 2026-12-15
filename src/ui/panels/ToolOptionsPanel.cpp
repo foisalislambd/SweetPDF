@@ -55,6 +55,11 @@ const ToolInfo toolInfo[] = {
       false, false },
     { Tool::Shape, "shape", "Rectangle", "Drag to draw a rectangle.", true, true, true },
     { Tool::Ellipse, "ellipse", "Ellipse", "Drag to draw an ellipse.", true, true, true },
+    { Tool::Polygon, "polygon", "Polygon",
+      "Click each corner; Enter, double-click or the first corner finishes, Esc cancels.", true,
+      true, true },
+    { Tool::PolyLine, "polyline", "Polyline",
+      "Click each point; Enter or double-click finishes, Esc cancels.", true, true, true },
     { Tool::Line, "line", "Line", "Drag from one point to another to draw a straight line.", true,
       true, true },
     { Tool::Arrow, "arrow", "Arrow", "Drag to draw a line with an arrowhead at the end.", true, true,
@@ -76,7 +81,8 @@ const ToolInfo toolInfo[] = {
 
 bool isShapeFamily(Tool tool)
 {
-    return tool == Tool::Shape || tool == Tool::Ellipse || tool == Tool::Line || tool == Tool::Arrow
+    return tool == Tool::Shape || tool == Tool::Ellipse || tool == Tool::Polygon
+        || tool == Tool::PolyLine || tool == Tool::Line || tool == Tool::Arrow
         || tool == Tool::Callout;
 }
 
@@ -222,7 +228,7 @@ void ToolOptionsPanel::rebuild()
         m_body->addWidget(buildOpacityRow(this));
     if (info->border)
         m_body->addWidget(buildBorderWidthRow(this));
-    if (m_tool == Tool::Shape || m_tool == Tool::Ellipse)
+    if (m_tool == Tool::Shape || m_tool == Tool::Ellipse || m_tool == Tool::Polygon)
         m_body->addWidget(buildFillRow(this));
     if (m_tool == Tool::AddText || m_tool == Tool::Callout)
         m_body->addWidget(buildFontSizeRow(this));
@@ -458,6 +464,8 @@ QWidget *ToolOptionsPanel::buildShapePresets(QWidget *parent)
     } presets[] = {
         { "addShape", "shape", "Rectangle", Tool::Shape },
         { "addEllipse", "ellipse", "Ellipse", Tool::Ellipse },
+        { "toolPolygon", "polygon", "Polygon", Tool::Polygon },
+        { "toolPolyline", "polyline", "Polyline", Tool::PolyLine },
         { "addLine", "line", "Line", Tool::Line },
         { "addArrow", "arrow", "Arrow", Tool::Arrow },
         { "addCallout", "note", "Callout", Tool::Callout },

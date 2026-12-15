@@ -124,6 +124,10 @@ public:
     /// Marks a comment resolved (or reopens it), as one undo step.
     bool setAnnotationResolved(int pageIndex, int objectNumber, bool resolved);
 
+    /// Sets whether an annotation prints and whether it is hidden, as one
+    /// undo step. Returns false when nothing would change.
+    bool setAnnotationFlags(int pageIndex, int objectNumber, bool print, bool hidden);
+
     QList<Annotation> annotationsOnPage(int pageIndex) const;
 
     /// Currently selected annotation, or an object number of 0 for none.
@@ -191,6 +195,15 @@ public:
     /// Writes a field value without touching the undo stack. For the commands.
     bool writeFormValue(int pageIndex, int objectNumber, const QString &value);
 
+    /// Field authoring properties, undoably. `maxLength` of 0 means no limit
+    /// and only applies to text fields; the flags apply to any fillable field.
+    /// Each returns false when the field is missing or already has that value.
+    bool setFormMaxLength(int pageIndex, int objectNumber, int maxLength);
+    bool setFormRequired(int pageIndex, int objectNumber, bool required);
+    bool setFormReadOnly(int pageIndex, int objectNumber, bool readOnly);
+    bool setFormEditableCombo(int pageIndex, int objectNumber, bool editable);
+    bool setFormMultiSelect(int pageIndex, int objectNumber, bool multiSelect);
+
     /// Shows or hides an optional-content layer and refreshes every page.
     bool setLayerEnabled(int index, bool enabled);
 
@@ -210,6 +223,10 @@ public:
     /// Replaces the outline from exportOutline() text, undoably.
     bool importOutline(const QString &text);
     bool setLayerLocked(int index, bool locked);
+    /// Adds an optional-content layer, undoably. Goes through a structural
+    /// edit because MuPDF caches the layer list: only the re-open inside
+    /// applyStructuralEdit makes the new layer appear in layers().
+    bool addLayer(const QString &name, QString *errorMessage = nullptr);
     /// Removes every markup annotation as one undoable step. Returns count.
     int removeAllAnnotations(bool includeLinks = false);
     /// Reverses the page order as one undoable step.
@@ -239,6 +256,12 @@ public:
     bool applyDocumentInfo(const DocumentInfo &info);
     bool applyAnnotationRect(int pageIndex, int objectNumber, const QRectF &rect);
     bool writeAnnotationState(int pageIndex, int objectNumber, const QString &state);
+    bool writeAnnotationFlags(int pageIndex, int objectNumber, bool print, bool hidden);
+    bool writeFormMaxLength(int pageIndex, int objectNumber, int maxLength);
+    bool writeFormRequired(int pageIndex, int objectNumber, bool required);
+    bool writeFormReadOnly(int pageIndex, int objectNumber, bool readOnly);
+    bool writeFormEditableCombo(int pageIndex, int objectNumber, bool editable);
+    bool writeFormMultiSelect(int pageIndex, int objectNumber, bool multiSelect);
     bool restoreDocumentBytes(const QByteArray &bytes);
 
 public Q_SLOTS:

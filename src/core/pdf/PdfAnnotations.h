@@ -149,6 +149,12 @@ bool setState(PdfDocument &document, int pageIndex, int objectNumber, const QStr
 /// Convenience for the common case: Completed when resolved, None otherwise.
 bool setResolved(PdfDocument &document, int pageIndex, int objectNumber, bool resolved);
 
+/// Sets the print and hidden bits of the annotation flags (/F). Every other
+/// flag bit (no-zoom, read-only, locked, …) is preserved, because callers
+/// only know about these two and must not clear state they cannot see.
+/// Returns false when the annotation is not there.
+bool setFlags(PdfDocument &document, int pageIndex, int objectNumber, bool print, bool hidden);
+
 /// True when the page carries at least one redaction annotation waiting to be
 /// applied.
 bool hasPendingRedactions(const PdfDocument &document, int pageIndex);

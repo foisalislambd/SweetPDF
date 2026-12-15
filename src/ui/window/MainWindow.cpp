@@ -6,8 +6,11 @@
 #include "core/session/DocumentSession.h"
 #include "core/pdf/PdfForms.h"
 #include "ui/dialogs/CompareDialog.h"
+#include "ui/dialogs/CropBoxDialog.h"
 #include "ui/dialogs/ExportImagesDialog.h"
+#include "ui/dialogs/FontsDialog.h"
 #include "ui/dialogs/HeaderFooterDialog.h"
+#include "ui/dialogs/JavaScriptDialog.h"
 #include "ui/dialogs/OcrDialog.h"
 #include "ui/dialogs/PageRangeInput.h"
 #include "ui/dialogs/PreferencesDialog.h"
@@ -258,13 +261,13 @@ void MainWindow::createActions()
                       QKeySequence(), [this] { saveDocumentAs(true); });
     addDocumentAction(QStringLiteral("print"), tr("Print"), QStringLiteral("print"),
                       QKeySequence::Print, [this] { printDocument(); });
-    addDocumentAction(QStringLiteral("exportImages"), tr("Images"), QStringLiteral("export"),
+    addDocumentAction(QStringLiteral("exportImages"), tr("Images"), QStringLiteral("image"),
                       QKeySequence(), [this] { exportImages(); });
     addDocumentAction(QStringLiteral("exportText"), tr("Plain text"), QStringLiteral("text-select"),
                       QKeySequence(), [this] { exportText(); });
     addDocumentAction(QStringLiteral("exportHtml"), tr("HTML"), QStringLiteral("convert"),
                       QKeySequence(), [this] { exportHtml(); });
-    addDocumentAction(QStringLiteral("exportSvg"), tr("SVG"), QStringLiteral("convert"),
+    addDocumentAction(QStringLiteral("exportSvg"), tr("SVG"), QStringLiteral("svg"),
                       QKeySequence(), [this] { exportSvg(); });
 
     // Find and clipboard
@@ -345,6 +348,10 @@ void MainWindow::createActions()
           QKeySequence() },
         { "addEllipse", tr("Ellipse"), QStringLiteral("ellipse"), core::Tool::Ellipse,
           QKeySequence() },
+        { "toolPolygon", tr("Polygon"), QStringLiteral("polygon"), core::Tool::Polygon,
+          QKeySequence() },
+        { "toolPolyline", tr("Polyline"), QStringLiteral("polyline"), core::Tool::PolyLine,
+          QKeySequence() },
         { "addLine", tr("Line"), QStringLiteral("line"), core::Tool::Line, QKeySequence() },
         { "addArrow", tr("Arrow"), QStringLiteral("arrow"), core::Tool::Arrow, QKeySequence() },
         { "addCallout", tr("Callout"), QStringLiteral("note"), core::Tool::Callout, QKeySequence() },
@@ -364,46 +371,14 @@ void MainWindow::createActions()
         const core::Tool tool = definition.tool;
         connect(entry, &QAction::triggered, this, [this, tool] {
             if (auto *session = currentSession()) {
-                // Picking a session tool leaves any vertex shape behind, even
-                // Rectangle, whose session tool is the one vertex tools park on.
-                if (PageView *view = currentView())
-                    view->setVertexTool(PageView::VertexTool::None);
+                // The session tool is the single source of truth; the view
+                // drops any half-placed vertices when it changes.
                 session->setTool(tool);
                 revealToolOptions();
             }
         });
     }
     action(QStringLiteral("toolSelect"))->setChecked(true);
-
-    // Polygon/polyline have no core::Tool entry yet, so they arm the view
-    // directly and park the session on Shape for its tool options.
-    const struct {
-        const char *id;
-        QString text;
-        QString iconName;
-        PageView::VertexTool vertexTool;
-    } vertexTools[] = {
-        { "toolPolygon", tr("Polygon"), QStringLiteral("shape"), PageView::VertexTool::Polygon },
-        { "toolPolyline", tr("Polyline"), QStringLiteral("line"),
-          PageView::VertexTool::PolyLine },
-    };
-    for (const auto &definition : vertexTools) {
-        QAction *entry = makeAction(QString::fromLatin1(definition.id), definition.text,
-                                    definition.iconName);
-        entry->setCheckable(true);
-        toolGroup->addAction(entry);
-        m_documentActions.append(entry);
-        const PageView::VertexTool vertexTool = definition.vertexTool;
-        connect(entry, &QAction::triggered, this, [this, vertexTool] {
-            auto *session = currentSession();
-            PageView *view = currentView();
-            if (!session || !view || !requireEditableDocument())
-                return;
-            session->setTool(core::Tool::Shape);
-            view->setVertexTool(vertexTool);
-            revealToolOptions();
-        });
-    }
 
     QAction *deleteAnnotation = makeAction(QStringLiteral("deleteAnnotation"), tr("Delete"),
                                           QStringLiteral("trash"));
@@ -445,7 +420,8 @@ void MainWindow::createActions()
                       QKeySequence(), [this] { mergeDocuments(); });
     addDocumentAction(QStringLiteral("split"), tr("Split"), QStringLiteral("split"),
                       QKeySequence(), [this] { splitDocument(); });
-    addDocumentAction(QStringLiteral("reversePages"), tr("Reverse Pages"), QStringLiteral("pages"),
+    addDocumentAction(QStringLiteral("reversePages"), tr("Reverse Pages"),
+                      QStringLiteral("reverse-pages"),
                       QKeySequence(), [this] { reversePages(); });
     addDocumentAction(QStringLiteral("rotateAllPages"), tr("Rotate All Pages"),
                       QStringLiteral("rotate-right"), QKeySequence(), [this] { rotateAllPages(); });
@@ -469,10 +445,11 @@ void MainWindow::createActions()
     addDocumentAction(QStringLiteral("grayscale"), tr("Grayscale"), QStringLiteral("layers"),
                       QKeySequence(), [this] { convertToGrayscale(); });
     addDocumentAction(QStringLiteral("removeComments"), tr("Remove Comments"),
-                      QStringLiteral("trash"), QKeySequence(), [this] { removeAllComments(); });
+                      QStringLiteral("remove-all"), QKeySequence(),
+                      [this] { removeAllComments(); });
     addDocumentAction(QStringLiteral("exportComments"), tr("Export Comments"),
                       QStringLiteral("export"), QKeySequence(), [this] { exportComments(); });
-    addDocumentAction(QStringLiteral("documentStats"), tr("Document Info"), QStringLiteral("info"),
+    addDocumentAction(QStringLiteral("documentStats"), tr("Document Info"), QStringLiteral("stats"),
                       QKeySequence(), [this] { showDocumentStats(); });
     addDocumentAction(QStringLiteral("reload"), tr("Reload"), QStringLiteral("open"),
                       QKeySequence(), [this] { reloadDocument(); });
@@ -559,6 +536,25 @@ void MainWindow::createActions()
 
     addDocumentAction(QStringLiteral("flatten"), tr("Flatten"), QStringLiteral("layers"),
                       QKeySequence(), [this] { flattenDocument(); });
+    addDocumentAction(QStringLiteral("fonts"), tr("Fonts"), QStringLiteral("edit-text"),
+                      QKeySequence(), [this] { showFonts(); });
+    addDocumentAction(QStringLiteral("javaScript"), tr("Document JavaScript"),
+                      QStringLiteral("shield"), QKeySequence(),
+                      [this] { manageJavaScript(); });
+    addDocumentAction(QStringLiteral("exportOutline"), tr("Export Bookmarks"),
+                      QStringLiteral("bookmark"), QKeySequence(),
+                      [this] { exportOutline(); });
+    addDocumentAction(QStringLiteral("importOutline"), tr("Import Bookmarks"),
+                      QStringLiteral("bookmark"), QKeySequence(),
+                      [this] { importOutline(); });
+    addDocumentAction(QStringLiteral("cropBox"), tr("Crop Box"), QStringLiteral("crop"),
+                      QKeySequence(), [this] { editCropBox(); });
+    addDocumentAction(QStringLiteral("wordCount"), tr("Word Count"),
+                      QStringLiteral("stats"), QKeySequence(),
+                      [this] { showWordCount(); });
+    addDocumentAction(QStringLiteral("countMatches"), tr("Count Matches"),
+                      QStringLiteral("search"), QKeySequence(),
+                      [this] { countMatches(); });
 
     // Content
     addDocumentAction(QStringLiteral("editText"), tr("Edit Text"),
@@ -583,7 +579,8 @@ void MainWindow::createActions()
     addDocumentAction(QStringLiteral("manageLinks"), tr("Edit Links"), QStringLiteral("link"),
                       QKeySequence(), [this] { manageLinks(); });
     addDocumentAction(QStringLiteral("removeAllLinks"), tr("Remove All Links"),
-                      QStringLiteral("trash"), QKeySequence(), [this] { removeAllLinks(); });
+                      QStringLiteral("remove-all"), QKeySequence(),
+                      [this] { removeAllLinks(); });
     addDocumentAction(QStringLiteral("replaceAll"), tr("Replace All"), QStringLiteral("edit-text"),
                       QKeySequence(), [this] { replaceAllText(); });
     addDocumentAction(QStringLiteral("addFormField"), tr("New Field"), QStringLiteral("form"),
@@ -892,6 +889,12 @@ void MainWindow::createActions()
     shortCaption(QStringLiteral("fromImages"), tr("Images"));
     shortCaption(QStringLiteral("grayscale"), tr("Gray"));
     shortCaption(QStringLiteral("documentStats"), tr("Info"));
+    shortCaption(QStringLiteral("javaScript"), tr("Scripts"));
+    shortCaption(QStringLiteral("exportOutline"), tr("Export"));
+    shortCaption(QStringLiteral("importOutline"), tr("Import"));
+    shortCaption(QStringLiteral("cropBox"), tr("Crop Box"));
+    shortCaption(QStringLiteral("wordCount"), tr("Words"));
+    shortCaption(QStringLiteral("countMatches"), tr("Count"));
 }
 
 // --- Menus -----------------------------------------------------------------
@@ -923,7 +926,9 @@ void MainWindow::createAppMenu()
     exportMenu->addAction(action(QStringLiteral("exportDocx")));
     exportMenu->addAction(action(QStringLiteral("exportXlsx")));
     exportMenu->addAction(action(QStringLiteral("exportPptx")));
+    exportMenu->addAction(action(QStringLiteral("exportOutline")));
     file->addAction(action(QStringLiteral("importOffice")));
+    file->addAction(action(QStringLiteral("importOutline")));
     file->addSeparator();
     file->addAction(action(QStringLiteral("print")));
     file->addSeparator();
@@ -943,6 +948,8 @@ void MainWindow::createAppMenu()
     edit->addAction(action(QStringLiteral("find")));
     edit->addAction(action(QStringLiteral("findNext")));
     edit->addAction(action(QStringLiteral("findPrevious")));
+    edit->addAction(action(QStringLiteral("countMatches")));
+    edit->addAction(action(QStringLiteral("wordCount")));
     edit->addSeparator();
     edit->addAction(action(QStringLiteral("editText")));
     edit->addAction(action(QStringLiteral("editImage")));
@@ -995,6 +1002,7 @@ void MainWindow::createAppMenu()
     page->addAction(action(QStringLiteral("rotateAllPages")));
     page->addAction(action(QStringLiteral("reversePages")));
     page->addAction(action(QStringLiteral("cropPage")));
+    page->addAction(action(QStringLiteral("cropBox")));
     page->addAction(action(QStringLiteral("pageSize")));
     page->addAction(action(QStringLiteral("deskew")));
     page->addAction(action(QStringLiteral("insertScan")));
@@ -1022,6 +1030,10 @@ void MainWindow::createAppMenu()
     tools->addAction(action(QStringLiteral("prepareShare")));
     tools->addAction(action(QStringLiteral("batch")));
     tools->addAction(action(QStringLiteral("makeEditable")));
+    tools->addSeparator();
+    tools->addAction(action(QStringLiteral("fonts")));
+    tools->addAction(action(QStringLiteral("javaScript")));
+    tools->addAction(action(QStringLiteral("documentStats")));
 
     m_appMenu->addSeparator();
 
@@ -1155,6 +1167,7 @@ void MainWindow::createRibbon()
     organise->addCompactAction(action(QStringLiteral("insertFromFile")));
     organise->addCompactAction(action(QStringLiteral("duplicatePage")));
     organise->addCompactAction(action(QStringLiteral("cropPage")));
+    organise->addCompactAction(action(QStringLiteral("cropBox")));
     organise->addCompactAction(action(QStringLiteral("headerFooter")));
     organise->addCompactAction(action(QStringLiteral("pageLabels")));
     organise->addCompactAction(action(QStringLiteral("pageSize")));
@@ -1233,6 +1246,14 @@ void MainWindow::createRibbon()
     formsGroup->addAction(action(QStringLiteral("forms")));
     formsGroup->addAction(action(QStringLiteral("addFormField")));
     formsGroup->addAction(action(QStringLiteral("flatten")));
+    RibbonGroup *documentGroup = toolsPage->addGroup(tr("Document"));
+    documentGroup->addAction(action(QStringLiteral("documentStats")));
+    documentGroup->addCompactAction(action(QStringLiteral("fonts")));
+    documentGroup->addCompactAction(action(QStringLiteral("javaScript")));
+    documentGroup->addCompactAction(action(QStringLiteral("wordCount")));
+    documentGroup->addCompactAction(action(QStringLiteral("countMatches")));
+    documentGroup->addCompactAction(action(QStringLiteral("exportOutline")));
+    documentGroup->addCompactAction(action(QStringLiteral("importOutline")));
     RibbonGroup *settingsGroup = toolsPage->addGroup(tr("Application"));
     settingsGroup->addAction(action(QStringLiteral("settings")));
     settingsGroup->addAction(action(QStringLiteral("clearDescription")));
@@ -1984,42 +2005,233 @@ void MainWindow::showDocumentStats()
     if (!session || !session->isLoaded())
         return;
 
-    int words = 0;
-    for (int index = 0; index < session->pageCount(); ++index) {
-        auto page = session->document()->page(index);
-        if (!page || !page->textLayer())
-            continue;
-        // Count in place: splitting every page into a word list (with a fresh
-        // regex per page) froze the window on long documents.
-        bool inWord = false;
-        for (const QChar ch : page->textLayer()->plainText()) {
-            if (ch.isSpace())
-                inWord = false;
-            else if (!inWord) {
-                inWord = true;
-                ++words;
-            }
-        }
-    }
-    int comments = 0;
-    if (session->document()->isPdf()) {
-        for (const core::Annotation &annotation : core::annotations::all(*session->document())) {
-            if (annotation.editable)
-                ++comments;
-        }
-    }
-    const core::DocumentInfo info = session->document()->info();
+    // Hold the document itself: the progress reporter pumps events, and the
+    // session could in principle swap documents while a scan is running.
+    const auto document = session->document();
+    const core::DocumentStats stats = document->stats();
+
+    core::TextStats text;
+    bool cancelled = false;
+    runWithProgress(tr("Counting words…"),
+                    [&](const std::function<bool(int, int)> &progress) {
+                        text = document->textStats(progress);
+                        cancelled = text.cancelled;
+                        return !cancelled;
+                    });
+    if (cancelled)
+        return;
+
+    const core::DocumentInfo info = document->info();
     const QString fileSize = session->filePath().isEmpty()
         ? tr("Not saved yet")
         : QLocale().formattedDataSize(info.fileSize);
-    QMessageBox::information(
-        this, tr("Document info"),
-        tr("Pages: %1\nWords: %2\nComments: %3\nFile size: %4\nFormat: %5")
-            .arg(session->pageCount())
-            .arg(words)
-            .arg(comments)
+    QStringList sizes;
+    for (const QSizeF &size : stats.pageSizes) {
+        sizes.append(tr("%1 × %2 pt").arg(size.width(), 0, 'f', 0)
+                         .arg(size.height(), 0, 'f', 0));
+    }
+    QMessageBox box(this);
+    box.setIcon(QMessageBox::Information);
+    box.setWindowTitle(tr("Document info"));
+    box.setText(
+        tr("Pages: %1\nWords: %2\nCharacters (without spaces): %3\n"
+           "Annotations: %4\nForm fields: %5\nEmbedded files: %6\nLayers: %7\n"
+           "Images: %8\nFonts: %9\nPage sizes: %10\nEncrypted: %11\n"
+           "JavaScript or open action: %12\nBookmarks: %13\n"
+           "File size: %14\nFormat: %15")
+            .arg(stats.pageCount)
+            .arg(text.words)
+            .arg(text.characters)
+            .arg(stats.annotationCount)
+            .arg(stats.formFieldCount)
+            .arg(stats.embeddedFileCount)
+            .arg(stats.layerCount)
+            .arg(stats.imageCount)
+            .arg(stats.fonts.size())
+            .arg(sizes.isEmpty() ? tr("Unknown") : sizes.join(QStringLiteral(", ")))
+            .arg(stats.encrypted ? tr("Yes") : tr("No"))
+            .arg(stats.hasJavaScript ? tr("Present") : tr("None"))
+            .arg(stats.hasOutline ? tr("Yes") : tr("No"))
             .arg(fileSize)
             .arg(info.format.isEmpty() ? tr("PDF") : info.format));
+    if (!stats.fonts.isEmpty())
+        box.setDetailedText(tr("Fonts:\n%1").arg(stats.fonts.join(QLatin1Char('\n'))));
+    box.exec();
+}
+
+void MainWindow::showFonts()
+{
+    auto *session = currentSession();
+    if (!session || !session->isLoaded())
+        return;
+    const auto document = session->document();
+    FontsDialog dialog(document->fonts(), document->isPdf(), this);
+    dialog.exec();
+}
+
+void MainWindow::manageJavaScript()
+{
+    auto *session = currentSession();
+    if (!session || !requireEditableDocument())
+        return;
+    JavaScriptDialog dialog(session, this);
+    dialog.exec();
+    if (dialog.changed())
+        report(tr("JavaScript updated. Undo restores the scripts."));
+}
+
+void MainWindow::exportOutline()
+{
+    auto *session = currentSession();
+    if (!session || !session->isLoaded())
+        return;
+    const QString text = session->document()->exportOutline();
+    if (text.isEmpty()) {
+        report(tr("This document has no bookmarks to export."));
+        return;
+    }
+    const QString path = QFileDialog::getSaveFileName(
+        this, tr("Export bookmarks"), suggestedPath(tr("-bookmarks"), QStringLiteral("txt")),
+        tr("Text files (*.txt)"));
+    if (path.isEmpty())
+        return;
+    QSaveFile file(path);
+    const QByteArray bytes = (text + QLatin1Char('\n')).toUtf8();
+    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size()
+        || !file.commit()) {
+        reportError(tr("Could not write the file"), file.errorString());
+        return;
+    }
+    report(tr("Bookmarks written to %1.").arg(QFileInfo(path).fileName()));
+}
+
+void MainWindow::importOutline()
+{
+    auto *session = currentSession();
+    if (!session || !requireEditableDocument())
+        return;
+    const QString path = QFileDialog::getOpenFileName(
+        this, tr("Import bookmarks"), QString(), tr("Text files (*.txt);;All files (*)"));
+    if (path.isEmpty())
+        return;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        reportError(tr("Could not read the file"), file.errorString());
+        return;
+    }
+    // A bookmark list is small; refuse anything that plainly is not one
+    // instead of feeding megabytes to the parser.
+    if (file.size() > 10 * 1024 * 1024) {
+        reportError(tr("Could not import bookmarks"),
+                    tr("That file is too large to be a bookmark list."));
+        return;
+    }
+    const QString text = QString::fromUtf8(file.readAll());
+    if (text.trimmed().isEmpty()) {
+        reportError(tr("Could not import bookmarks"),
+                    tr("That file is empty, so there is nothing to import."));
+        return;
+    }
+    const auto choice = QMessageBox::question(
+        this, tr("Import bookmarks"),
+        tr("Replace all bookmarks in %1 with the list in %2? This can be undone.")
+            .arg(session->displayName(), QFileInfo(path).fileName()),
+        QMessageBox::Cancel | QMessageBox::Yes, QMessageBox::Cancel);
+    if (choice != QMessageBox::Yes)
+        return;
+    if (!session->importOutline(text)) {
+        reportError(tr("Could not import bookmarks"),
+                    tr("That bookmark list could not be read. Each line is tabs for "
+                       "the depth, then the title, a tab, and a page number inside "
+                       "the document; a child line needs a parent line above it."));
+        return;
+    }
+    report(tr("Bookmarks imported from %1.").arg(QFileInfo(path).fileName()));
+}
+
+void MainWindow::showWordCount()
+{
+    auto *session = currentSession();
+    if (!session || !session->isLoaded())
+        return;
+    const auto document = session->document();
+    core::TextStats text;
+    runWithProgress(tr("Counting words…"),
+                    [&](const std::function<bool(int, int)> &progress) {
+                        text = document->textStats(progress);
+                        return !text.cancelled;
+                    });
+    if (text.cancelled)
+        return;
+    QMessageBox::information(
+        this, tr("Word count"),
+        tr("Words: %1\nCharacters (without spaces): %2\nPages scanned: %3")
+            .arg(text.words)
+            .arg(text.characters)
+            .arg(text.pagesScanned));
+}
+
+void MainWindow::countMatches()
+{
+    auto *session = currentSession();
+    if (!session || !session->isLoaded())
+        return;
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Count matches"));
+    auto *form = new QFormLayout;
+    auto *needle = new QLineEdit(&dialog);
+    needle->setAccessibleName(tr("Text to count"));
+    auto *matchCase = new QCheckBox(tr("Match case"), &dialog);
+    auto *wholeWords = new QCheckBox(tr("Whole words"), &dialog);
+    auto *regularExpression = new QCheckBox(tr("Regular expression"), &dialog);
+    if (FindBar *bar = currentFindBar()) {
+        needle->setText(bar->query());
+        matchCase->setChecked(bar->matchCase());
+        wholeWords->setChecked(bar->wholeWords());
+        regularExpression->setChecked(bar->regularExpression());
+    }
+    form->addRow(tr("Find"), needle);
+    form->addRow(QString(), matchCase);
+    form->addRow(QString(), wholeWords);
+    form->addRow(QString(), regularExpression);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel | QDialogButtonBox::Ok,
+                                         &dialog);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    auto *column = new QVBoxLayout(&dialog);
+    column->addLayout(form);
+    column->addWidget(buttons);
+    needle->selectAll();
+    needle->setFocus();
+    if (dialog.exec() != QDialog::Accepted || needle->text().isEmpty())
+        return;
+
+    core::PdfPage::FindOptions options;
+    options.matchCase = matchCase->isChecked();
+    options.wholeWords = wholeWords->isChecked();
+    options.regularExpression = regularExpression->isChecked();
+    const QString text = needle->text();
+    const auto document = session->document();
+    core::DocumentSearchResult result;
+    runWithProgress(tr("Searching the document…"),
+                    [&](const std::function<bool(int, int)> &progress) {
+                        result = document->searchDocument(text, options, progress);
+                        return !result.cancelled;
+                    });
+    if (result.cancelled)
+        return;
+    if (!result.error.isEmpty()) {
+        reportError(tr("Could not search"), result.error);
+        return;
+    }
+    QMessageBox::information(
+        this, tr("Count matches"),
+        tr("%n match(es) for \"%1\" on %2 page(s); %3 page(s) scanned.",
+           nullptr, result.totalHits)
+            .arg(text)
+            .arg(result.hits.size())
+            .arg(result.pagesScanned));
 }
 
 void MainWindow::reloadDocument()
@@ -2100,6 +2312,8 @@ bool MainWindow::confirmCloseTab(int index)
 
 void MainWindow::closeTab(int index)
 {
+    if (m_progressRunning)
+        return;
     QWidget *page = m_tabs->widget(index);
     if (!page || !confirmCloseTab(index))
         return;
@@ -2553,25 +2767,71 @@ void MainWindow::runWithProgress(
     const QString &title,
     const std::function<bool(const std::function<bool(int, int)> &)> &work)
 {
+    if (m_progressRunning)
+        return;
+    m_progressRunning = true;
+
     QProgressDialog progress(title, tr("Cancel"), 0, 100, this);
     progress.setWindowTitle(tr("SweetPDF"));
-    progress.setWindowModality(Qt::WindowModal);
+    progress.setWindowModality(Qt::ApplicationModal);
     progress.setMinimumDuration(400);
     progress.setAutoClose(true);
+    progress.setAccessibleName(title);
 
-    // The work runs on this thread, so the reporter is what keeps the dialog
-    // painting and the Cancel button clickable.
+    // The work runs on this thread, so the reporter pumps events to keep the
+    // dialog painting and Cancel clickable. That pumping is also the hazard:
+    // ExcludeUserInputEvents would starve the Cancel button itself, while
+    // plain processEvents would let the reader close the tab (deleting the
+    // session) or start another edit underneath the running job. So the
+    // window's command surfaces are disabled for the duration and restored
+    // afterwards; the modal dialog stays live. Callers that scan a document
+    // also hold a shared_ptr copy of it, so even a document swap elsewhere
+    // cannot free the document being scanned.
+    QList<QWidget *> surfaces;
+    for (QWidget *surface : { static_cast<QWidget *>(m_ribbon),
+                              static_cast<QWidget *>(m_sidebar),
+                              static_cast<QWidget *>(m_inspector),
+                              static_cast<QWidget *>(m_center) }) {
+        if (surface)
+            surfaces.append(surface);
+    }
+    QList<bool> surfaceStates;
+    for (QWidget *surface : surfaces) {
+        surfaceStates.append(surface->isEnabled());
+        surface->setEnabled(false);
+    }
+    QHash<QAction *, bool> actionStates;
+    for (QAction *entry : std::as_const(m_actions)) {
+        actionStates.insert(entry, entry->isEnabled());
+        entry->setEnabled(false);
+    }
+
     const auto reporter = [&progress](int done, int total) {
         progress.setMaximum(qMax(1, total));
         progress.setValue(qBound(0, done, total));
-        // Exclude user input: AllEvents here let the reader close the tab (and
-        // delete the session) underneath a running export.
-        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+        QCoreApplication::processEvents();
         return !progress.wasCanceled();
     };
 
-    const bool finished = work(reporter);
+    const auto restore = [this, &actionStates, &surfaces, &surfaceStates] {
+        for (auto it = actionStates.cbegin(); it != actionStates.cend(); ++it)
+            it.key()->setEnabled(it.value());
+        for (int index = 0; index < surfaces.size(); ++index)
+            surfaces.at(index)->setEnabled(surfaceStates.at(index));
+        m_progressRunning = false;
+    };
+
+    bool finished = false;
+    try {
+        finished = work(reporter);
+    } catch (...) {
+        progress.reset();
+        restore();
+        throw;
+    }
     progress.reset();
+    restore();
+
     if (!finished)
         report(tr("Cancelled."));
 }
@@ -3656,20 +3916,37 @@ void MainWindow::replaceAllText()
         QRectF area;
     };
     QList<Hit> hits;
-    const auto sensitivity = matchCase->isChecked() ? Qt::CaseSensitive : Qt::CaseInsensitive;
-    for (int pageIndex = 0; pageIndex < session->pageCount(); ++pageIndex) {
-        auto page = session->document()->page(pageIndex);
+    // The scan itself is the core's cancellable document search (the same
+    // ranges the per-page findAll produced); only turning ranges into boxes
+    // stays here, because that is what the replacement drawing needs.
+    core::PdfPage::FindOptions options;
+    options.matchCase = matchCase->isChecked();
+    const QString needle = find->text();
+    const auto document = session->document();
+    core::DocumentSearchResult found;
+    runWithProgress(tr("Searching the document…"),
+                    [&](const std::function<bool(int, int)> &progress) {
+                        found = document->searchDocument(needle, options, progress);
+                        return !found.cancelled;
+                    });
+    if (found.cancelled)
+        return;
+    if (!found.error.isEmpty()) {
+        reportError(tr("Could not search"), found.error);
+        return;
+    }
+    for (const core::DocumentSearchHit &hit : found.hits) {
+        auto page = document->page(hit.pageIndex);
         if (!page || !page->textLayer())
             continue;
-        for (const core::TextRange &range :
-             page->textLayer()->findAll(find->text(), sensitivity, false)) {
+        for (const core::TextRange &range : hit.ranges) {
             const QList<QRectF> boxes = page->textLayer()->boxes(range);
             if (boxes.isEmpty())
                 continue;
             QRectF area = boxes.first();
             for (const QRectF &box : boxes)
                 area = area.united(box);
-            hits.append({ pageIndex, boxes, area });
+            hits.append({ hit.pageIndex, boxes, area });
         }
     }
     if (hits.isEmpty()) {
@@ -3689,7 +3966,7 @@ void MainWindow::replaceAllText()
     QString error;
     const bool cleared = session->applyStructuralEdit(
         tr("Remove old text"),
-        [hits](core::PdfDocument &document) {
+        [hits](core::PdfDocument &doc) {
             QList<int> pages;
             for (const Hit &hit : hits) {
                 core::AnnotationSpec mark;
@@ -3697,12 +3974,12 @@ void MainWindow::replaceAllText()
                 mark.pageIndex = hit.page;
                 mark.quads = hit.boxes;
                 mark.color = Qt::white;
-                core::annotations::add(document, mark);
+                core::annotations::add(doc, mark);
                 if (!pages.contains(hit.page))
                     pages.append(hit.page);
             }
             for (int page : pages)
-                document.applyRedactions(page);
+                doc.applyRedactions(page);
         },
         &error);
     if (!cleared) {
@@ -3834,6 +4111,20 @@ void MainWindow::cropCurrentPage()
         reportError(tr("Could not crop the page"), error);
     else
         report(tr("Cropped page %1.").arg(session->currentPage() + 1));
+}
+
+void MainWindow::editCropBox()
+{
+    auto *session = currentSession();
+    if (!session || !requireEditableDocument(true))
+        return;
+    CropBoxDialog dialog(session, session->currentPage(), this);
+    dialog.exec();
+    if (dialog.changed()) {
+        report(dialog.allPages()
+                   ? tr("Crop box applied to every page.")
+                   : tr("Crop box applied to page %1.").arg(session->currentPage() + 1));
+    }
 }
 
 void MainWindow::resizePages()
@@ -5178,15 +5469,6 @@ void MainWindow::syncToolActions()
     if (!session)
         return;
 
-    if (PageView *view = currentView(); view && view->vertexTool() != PageView::VertexTool::None) {
-        const char *vertexId = view->vertexTool() == PageView::VertexTool::Polygon
-            ? "toolPolygon"
-            : "toolPolyline";
-        if (QAction *entry = action(QString::fromLatin1(vertexId)))
-            entry->setChecked(true);
-        return;
-    }
-
     const core::Tool tool = session->tool();
     const char *id = "toolSelect";
     switch (tool) {
@@ -5219,6 +5501,12 @@ void MainWindow::syncToolActions()
         break;
     case core::Tool::Ellipse:
         id = "addEllipse";
+        break;
+    case core::Tool::Polygon:
+        id = "toolPolygon";
+        break;
+    case core::Tool::PolyLine:
+        id = "toolPolyline";
         break;
     case core::Tool::Line:
         id = "addLine";
@@ -5434,6 +5722,12 @@ void MainWindow::rebuildRecentMenu()
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+    if (m_progressRunning) {
+        // A scan is pumping events on this thread; closing now would delete
+        // the session it is reading. Cancel the job first.
+        event->ignore();
+        return;
+    }
     QStringList unsaved;
     for (int index = 0; index < m_tabs->count(); ++index) {
         if (PageView *view = viewAt(index)) {

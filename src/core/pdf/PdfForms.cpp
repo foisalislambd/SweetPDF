@@ -453,6 +453,46 @@ bool setReadOnly(PdfDocument &document, int pageIndex, int objectNumber, bool re
                               });
 }
 
+namespace {
+
+/// Writes a choice flag only when the widget really is that kind of choice
+/// field, so the bit is never stored where a reader would read it as a
+/// different flag.
+bool setChoiceFlag(PdfDocument &document, int pageIndex, int objectNumber,
+                   enum pdf_widget_type kind, int bit, bool on)
+{
+    document.ensureStructure();
+    bool written = false;
+    const bool found = withWidget(
+        document, pageIndex, objectNumber,
+        [&](fz_context *ctx, pdf_document *, pdf_annot *widget) {
+            if (pdf_widget_type(ctx, widget) != kind)
+                return;
+            writeFlag(ctx, fieldDict(ctx, pdf_annot_obj(ctx, widget)), bit, on);
+            pdf_update_widget(ctx, widget);
+            written = true;
+        });
+    if (found && written) {
+        if (auto page = document.page(pageIndex))
+            page->discardDisplayList();
+    }
+    return found && written;
+}
+
+} // namespace
+
+bool setEditableCombo(PdfDocument &document, int pageIndex, int objectNumber, bool editable)
+{
+    return setChoiceFlag(document, pageIndex, objectNumber, PDF_WIDGET_TYPE_COMBOBOX,
+                         kChoiceEdit, editable);
+}
+
+bool setMultiSelect(PdfDocument &document, int pageIndex, int objectNumber, bool multiSelect)
+{
+    return setChoiceFlag(document, pageIndex, objectNumber, PDF_WIDGET_TYPE_LISTBOX,
+                         kChoiceMultiSelect, multiSelect);
+}
+
 QString onStateOf(const PdfDocument &document, int pageIndex, int objectNumber)
 {
     QString state;
