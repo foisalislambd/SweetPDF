@@ -4,11 +4,15 @@ cmake_minimum_required(VERSION 3.21)
 # binary, the package file names and the About box always agree. Local builds
 # fall back to 0.0.0 to make "this is not a release" obvious.
 set(SWEETPDF_VERSION "0.0.0" CACHE STRING "Version to stamp into the build")
+if(NOT SWEETPDF_VERSION MATCHES "^[0-9]+\.[0-9]+\.[0-9]+$")
+    message(FATAL_ERROR
+        "SWEETPDF_VERSION must be major.minor.patch, got '${SWEETPDF_VERSION}'")
+endif()
 
 project(SweetPDF
     VERSION ${SWEETPDF_VERSION}
     DESCRIPTION "All-in-one open source PDF editor"
-    HOMEPAGE_URL "https://github.com/foisalislambd/sweetPDF"
+    HOMEPAGE_URL "https://github.com/foisalislambd/SweetPDF"
     LANGUAGES CXX
 )
 
@@ -56,8 +60,11 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/mupdf/install/include/mupdf/fitz/version.h")
     unset(MuPDF_THIRD_LIBRARY CACHE)
 endif()
 
-find_package(MuPDF REQUIRED)
-find_package(SQLite3 REQUIRED)
+# 1.27 is the floor: older releases lack form/link APIs the editor calls.
+find_package(MuPDF 1.27 REQUIRED)
+# No SQLite dependency of our own: preferences and recent files live in
+# QSettings. (A static MuPDF may still pull libsqlite3 in; FindMuPDF links
+# it when present.)
 
 if(SWEETPDF_ENABLE_OCR)
     find_package(Tesseract)

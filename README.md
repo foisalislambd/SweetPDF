@@ -41,7 +41,7 @@ computer: no account, no upload, no subscription.
 ## Install
 
 Grab the newest build from the [releases
-page](https://github.com/foisalislambd/sweetPDF/releases). Every release lists a
+page](https://github.com/foisalislambd/SweetPDF/releases). Every release lists a
 `SHA256SUMS` file if you want to check your download.
 
 
@@ -192,10 +192,13 @@ text, or the document as HTML.
 | Action                        | Shortcut                     |
 | ----------------------------- | ---------------------------- |
 | Open                          | `Ctrl+O`                     |
+| New document                  | `Ctrl+N`                     |
 | Save / save as                | `Ctrl+S` / `Ctrl+Shift+S`    |
 | Print                         | `Ctrl+P`                     |
 | Undo / redo                   | `Ctrl+Z` / `Ctrl+Shift+Z`    |
 | Find / next / previous        | `Ctrl+F` / `F3` / `Shift+F3` |
+| Go to page                    | `Ctrl+G`                     |
+| Presentation                  | `F5`                         |
 | Copy / select all             | `Ctrl+C` / `Ctrl+A`          |
 | Delete selected comment       | `Delete`                     |
 | Cancel placement or selection | `Esc`                        |
@@ -203,7 +206,7 @@ text, or the document as HTML.
 | Zoom in / out                 | `Ctrl++` / `Ctrl+-`          |
 | Actual size                   | `Ctrl+0`                     |
 | Fit page / fit width          | `Ctrl+1` / `Ctrl+2`          |
-| Select / pan tool             | `V` / `H`                    |
+| Select / pan / text tool      | `V` / `H` / `T`              |
 | Navigation panel              | `Ctrl+B`                     |
 | Properties panel              | `Ctrl+J`                     |
 | Zoom with the wheel           | `Ctrl+Wheel`                 |
@@ -262,7 +265,7 @@ on macOS. Recent files and window layout live there too.
 sudo apt-get install -y --no-install-recommends \
   build-essential cmake ninja-build git pkg-config \
   qt6-base-dev qt6-base-dev-tools qt6-svg-dev qt6-tools-dev qt6-tools-dev-tools libgl1-mesa-dev \
-  libmupdf-dev libtesseract-dev libleptonica-dev libsqlite3-dev \
+  libmupdf-dev libtesseract-dev libleptonica-dev \
   libfreetype-dev libharfbuzz-dev libjpeg-dev libopenjp2-7-dev libjbig2dec0-dev \
   zlib1g-dev libbrotli-dev libmujs-dev libgumbo-dev tesseract-ocr tesseract-ocr-eng
 
@@ -280,7 +283,7 @@ reports what it changed, and the current signature-check API) run
 
 ```bash
 sudo dnf install gcc-c++ cmake ninja-build qt6-qtbase-devel qt6-qtsvg-devel \
-  mupdf-devel tesseract-devel leptonica-devel sqlite-devel
+  mupdf-devel tesseract-devel leptonica-devel ghostscript
 ```
 
 
@@ -289,7 +292,7 @@ sudo dnf install gcc-c++ cmake ninja-build qt6-qtbase-devel qt6-qtsvg-devel \
 
 ```bash
 pacman -S --needed mingw-w64-ucrt-x86_64-{toolchain,cmake,ninja,qt6-base,qt6-svg,qt6-tools} \
-                   mingw-w64-ucrt-x86_64-{libmupdf,sqlite3,tesseract-ocr}
+                   mingw-w64-ucrt-x86_64-{libmupdf,tesseract-ocr,tesseract-data-eng,ghostscript}
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
@@ -299,7 +302,7 @@ cmake --build build
 ### macOS
 
 ```bash
-brew install cmake ninja qt mupdf tesseract sqlite
+brew install cmake ninja qt mupdf tesseract ghostscript
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
@@ -321,7 +324,7 @@ document; without it they are skipped. Run them with `ctest --test-dir build`.
 
 ## What it does
 
-**Read** — open PDF, XPS, EPUB, CBZ and SVG; continuous, single and two-page
+**Read** — open PDF, XPS, EPUB, CBZ, SVG, Markdown, HTML, plain text and FictionBook; continuous, single and two-page
 layouts; fit page or width; animated zoom and scrolling; thumbnails, bookmarks
 and document properties; clickable links; tabs, recent files and session
 restore; light and dark themes.
@@ -352,7 +355,9 @@ by dragging a box or drop it on every page at once.
 redaction that removes the content underneath, and watermarks.
 
 **Convert** — OCR to a searchable PDF through Tesseract, export pages as images,
-plain text or HTML, print, and compress.
+plain text, HTML or Office files (Word, Excel, PowerPoint), import Office files,
+print, and compress. Header/footer, crop, deskew, compare, batch and sanitize
+tools live on the *Tools* tab.
 
 Every edit is one step on the undo stack, including page operations, which are
 undone by restoring the document exactly as it was.
@@ -365,7 +370,7 @@ undone by restoring the document exactly as it was.
 | UI                        | Qt 6 Widgets          | A ribbon, dock panels and a canvas with hundreds of items stay fast and feel native; QML would add a runtime and buy little for a dense desktop tool. |
 | Render, text, annotations | MuPDF                 | One C API that covers rasterising, structured text extraction, annotations, redaction, page trees and encryption. |
 | OCR                       | Tesseract + Leptonica | The only serious open source engine, with per-word bounding boxes for an invisible text layer.                                                        |
-| Local state               | SQLite                | Recent files, per-document session state and annotation drafts.                                                                                       |
+| Local state               | QSettings             | Preferences, recent files and session restore, in the platform's usual settings store.                                                                  |
 | Build                     | CMake + Ninja         | One build description for all three platforms.                                                                                                        |
 
 
@@ -429,8 +434,8 @@ A release run reads [`version.md`](version.md) first, then builds and tests all
 platforms, and only creates the tag and the GitHub release when that number is
 greater than the newest `v*` tag and every platform succeeded. The same number,
 or a smaller one, still builds and tests `main` and publishes nothing. The
-builds share one matrix job with `fail-fast: true`, so the first failure
-cancels the remaining platforms; because the tag is created by the publish step,
+builds share one matrix job with `fail-fast: false`, so one platform failing
+never hides the other platform's result; because the tag is created by the publish step,
 a failed run leaves no tag and no release behind. Release runs queue instead of
 cancelling each other, so a run that is already publishing is never interrupted.
 
@@ -470,7 +475,7 @@ and icon caches on install so the menu entry appears immediately.
 10. **Cryptographic signatures** — validation is done. Creating a signature is
    not: that needs MuPDF's PKCS#7 helper and OpenSSL, which this build does not
    link.
-11. **Conversion** — Office formats, in and out.
+11. **Conversion** — Office formats, in and out (Word, Excel, PowerPoint). *Done.*
 12. **Attachments and layers** — list embedded files and show or hide optional
    content. *Done.*
 
@@ -484,7 +489,7 @@ style, and what review looks for. In short: keep `core` free of widget
 dependencies, build with `SWEETPDF_WARNINGS_AS_ERRORS=ON`, make document changes
 undoable, and match the surrounding style.
 
-- Found a bug? [Report it](https://github.com/foisalislambd/sweetPDF/issues/new/choose)
+- Found a bug? [Report it](https://github.com/foisalislambd/SweetPDF/issues/new/choose)
 — please attach the document if you can share it.
 - Found a security problem? Follow the [security policy](SECURITY.md) and report
 it privately rather than in an issue.

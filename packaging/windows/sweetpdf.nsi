@@ -42,7 +42,7 @@ SetCompressor /SOLID lzma
 
 !define APPNAME "SweetPDF"
 !define PUBLISHER "SweetPDF contributors"
-!define HOMEPAGE "https://github.com/foisalislambd/sweetPDF"
+!define HOMEPAGE "https://github.com/foisalislambd/SweetPDF"
 !define EXENAME "sweetpdf.exe"
 !define PROGID "SweetPDF.Document"
 !define UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPNAME}"
@@ -88,6 +88,9 @@ Function .onInit
     ; A 32-bit build has no business installing on top of a 64-bit one, and the
     ; registry views differ, so be explicit about which one we write.
     SetRegView 64
+    ; This is a per-machine (admin) install, so shortcuts belong in the
+    ; all-users Start menu/Desktop, not the installing admin's profile.
+    SetShellVarContext all
 
     ; Upgrading over an old tree would leave DLLs behind that no longer belong to
     ; any version, so remove the previous install first if we can find it.
@@ -96,6 +99,12 @@ Function .onInit
         DetailPrint "Removing the previous version..."
         ClearErrors
         ExecWait '$R0 _?=$INSTDIR' $R1
+        ${If} ${Errors}
+        ${OrIf} $R1 != 0
+            MessageBox MB_OK|MB_ICONEXCLAMATION \
+                "The previous version could not be removed completely. Close ${APPNAME} if it is running, then run this installer again."
+            Abort
+        ${EndIf}
     ${EndIf}
 FunctionEnd
 
@@ -103,7 +112,8 @@ Section "${APPNAME}" SecMain
     SectionIn RO
 
     SetOutPath "$INSTDIR"
-    File /r "${STAGE}\*.*"
+    ; "*" not "*.*": the staged folder may hold extensionless files.
+    File /r "${STAGE}\*"
 
     WriteRegStr HKLM "Software\${APPNAME}" "InstallDir" "$INSTDIR"
     WriteRegStr HKLM "Software\${APPNAME}" "Version" "${VERSION}"
@@ -164,9 +174,19 @@ SectionEnd
 
 Function un.onInit
     SetRegView 64
+    SetShellVarContext all
 FunctionEnd
 
 Section "Uninstall"
+    ; Refuse to recursively delete a folder that is not an ${APPNAME}
+    ; install (a hand-edited registry value must not turn the uninstaller
+    ; into a delete-anything tool).
+    ${IfNot} ${FileExists} "$INSTDIR\${EXENAME}"
+        MessageBox MB_OK|MB_ICONSTOP \
+            "$INSTDIR does not look like an ${APPNAME} installation; nothing was removed."
+        Abort
+    ${EndIf}
+
     Delete "$SMPROGRAMS\${APPNAME}.lnk"
     Delete "$DESKTOP\${APPNAME}.lnk"
 

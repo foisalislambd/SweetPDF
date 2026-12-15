@@ -15,7 +15,7 @@ find_path(Tesseract_INCLUDE_DIR
     HINTS ${PC_TESSERACT_INCLUDE_DIRS}
 )
 find_library(Tesseract_LIBRARY
-    NAMES tesseract tesseract55 tesseract54 tesseract53
+    NAMES tesseract tesseract56 tesseract55 tesseract54 tesseract53
     HINTS ${PC_TESSERACT_LIBRARY_DIRS}
 )
 find_path(Leptonica_INCLUDE_DIR
