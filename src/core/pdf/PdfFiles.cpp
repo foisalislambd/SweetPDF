@@ -370,6 +370,57 @@ bool PdfDocument::removeEmbeddedFile(const QString &name)
     return removed;
 }
 
+bool PdfDocument::renameEmbeddedFile(const QString &oldName, const QString &newName)
+{
+    if (!m_pdf || oldName.trimmed().isEmpty() || newName.trimmed().isEmpty())
+        return false;
+    if (oldName.trimmed() == newName.trimmed())
+        return true;
+
+    ensureStructure();
+    fz_context *ctx = MuContext::forThread();
+    const QByteArray from = oldName.trimmed().toUtf8();
+    const QByteArray to = newName.trimmed().toUtf8();
+    bool renamed = false;
+
+    {
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
+        fz_var(renamed);
+        fz_try(ctx) {
+            QList<EmbeddedEntry> entries =
+                collectEmbedded(ctx, embeddedFilesRoot(ctx, m_pdf));
+            EmbeddedEntry *target = nullptr;
+            for (EmbeddedEntry &entry : entries) {
+                if (entry.name == to)
+                    fz_throw(ctx, FZ_ERROR_ARGUMENT, "an attachment with that name exists");
+                if (entry.name == from)
+                    target = &entry;
+            }
+            if (target) {
+                target->name = to;
+                // The name-tree key and the file spec's own F/UF entries
+                // are separate copies; updating only the key leaves other
+                // readers showing the old name.
+                pdf_dict_put_text_string(ctx, target->spec, PDF_NAME(F), to.constData());
+                pdf_obj *unicodeKey = pdf_new_name(ctx, "UF");
+                pdf_dict_put_text_string(ctx, target->spec, unicodeKey, to.constData());
+                pdf_drop_obj(ctx, unicodeKey);
+                rebuildEmbeddedTree(ctx, m_pdf, entries);
+                renamed = true;
+            }
+        }
+        fz_catch(ctx) {
+            qCWarning(lcPdf) << "Could not rename attachment" << oldName << ":"
+                             << MuContext::lastError(ctx);
+            return false;
+        }
+    }
+
+    if (renamed)
+        markEdited();
+    return renamed;
+}
+
 
 // --- XMP, viewer preferences, preflight stats, embedded images ------------
 
@@ -809,5 +860,320 @@ DocumentStats PdfDocument::stats() const
     return result;
 }
 
+
+
+// --- Fonts ------------------------------------------------------------------
+
+namespace {
+
+bool fontIsEmbedded(fz_context *ctx, pdf_obj *font)
+{
+    pdf_obj *descriptor = pdf_dict_gets(ctx, font, "FontDescriptor");
+    if (!descriptor) {
+        // Type0 fonts keep the descriptor on their CID descendant.
+        pdf_obj *descendants = pdf_dict_gets(ctx, font, "DescendantFonts");
+        if (descendants && pdf_is_array(ctx, descendants) && pdf_array_len(ctx, descendants) > 0)
+            descriptor = pdf_dict_gets(ctx, pdf_array_get(ctx, descendants, 0), "FontDescriptor");
+    }
+    if (!descriptor)
+        return false;
+    return pdf_dict_gets(ctx, descriptor, "FontFile") != nullptr
+        || pdf_dict_gets(ctx, descriptor, "FontFile2") != nullptr
+        || pdf_dict_gets(ctx, descriptor, "FontFile3") != nullptr;
+}
+
+void walkFonts(fz_context *ctx, pdf_obj *resources, QList<FontInfo> &out,
+               QSet<int> &visited, int depth = 0)
+{
+    if (!resources || depth > 16)
+        return;
+    if (pdf_obj *fonts = pdf_dict_gets(ctx, resources, "Font")) {
+        const int count = pdf_dict_len(ctx, fonts);
+        for (int index = 0; index < count; ++index) {
+            pdf_obj *font = pdf_dict_get_val(ctx, fonts, index);
+            const int number = pdf_to_num(ctx, font);
+            if (number != 0) {
+                if (visited.contains(number))
+                    continue;
+                visited.insert(number);
+            }
+            FontInfo info;
+            QString base = dictName(ctx, font, "BaseFont");
+            if (base.size() > 7 && base.at(6) == QLatin1Char('+')) {
+                info.subset = true;
+                base = base.mid(7);
+            }
+            info.name = base;
+            info.type = dictName(ctx, font, "Subtype");
+            info.embedded = fontIsEmbedded(ctx, font);
+            if (info.name.isEmpty())
+                continue;
+            const bool duplicate = std::any_of(
+                out.cbegin(), out.cend(), [&info](const FontInfo &other) {
+                    return other.name == info.name && other.type == info.type
+                        && other.embedded == info.embedded && other.subset == info.subset;
+                });
+            if (!duplicate)
+                out.append(info);
+        }
+    }
+    pdf_obj *xobjects = pdf_dict_gets(ctx, resources, "XObject");
+    if (!xobjects)
+        return;
+    const int count = pdf_dict_len(ctx, xobjects);
+    for (int index = 0; index < count; ++index) {
+        pdf_obj *object = pdf_dict_get_val(ctx, xobjects, index);
+        if (dictName(ctx, object, "Subtype") == QStringLiteral("Form"))
+            walkFonts(ctx, pdf_dict_gets(ctx, object, "Resources"), out, visited, depth + 1);
+    }
+}
+
+} // namespace
+
+QList<FontInfo> PdfDocument::fonts() const
+{
+    QList<FontInfo> result;
+    if (!m_pdf)
+        return result;
+    fz_context *ctx = MuContext::forThread();
+    const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
+    QSet<int> visited;
+    fz_try(ctx) {
+        for (int index = 0; index < m_pageCount; ++index) {
+            pdf_obj *pageObject = pdf_lookup_page_obj(ctx, m_pdf, index);
+            walkFonts(ctx, inheritableDict(ctx, pageObject, "Resources"), result, visited);
+        }
+        // Form fields draw with the AcroForm default resources, which no
+        // page references until a field is filled in.
+        pdf_obj *root = catalog(ctx, m_pdf);
+        pdf_obj *acroform = pdf_dict_get(ctx, root, PDF_NAME(AcroForm));
+        if (acroform)
+            walkFonts(ctx, pdf_dict_gets(ctx, acroform, "DR"), result, visited);
+    }
+    fz_catch(ctx) {
+        qCWarning(lcPdf) << "Could not list fonts:" << MuContext::lastError(ctx);
+    }
+    std::sort(result.begin(), result.end(), [](const FontInfo &a, const FontInfo &b) {
+        return a.name.compare(b.name, Qt::CaseInsensitive) < 0;
+    });
+    return result;
+}
+
+// --- Document JavaScript ------------------------------------------------------
+
+namespace {
+
+struct ScriptEntry
+{
+    QByteArray name;
+    pdf_obj *action = nullptr; ///< Borrowed; keep before rebuilding the tree.
+};
+
+QList<ScriptEntry> collectScripts(fz_context *ctx, pdf_document *pdf)
+{
+    QList<ScriptEntry> entries;
+    pdf_obj *root = catalog(ctx, pdf);
+    pdf_obj *names = pdf_dict_get(ctx, root, PDF_NAME(Names));
+    pdf_obj *tree = names ? pdf_dict_get(ctx, names, PDF_NAME(JavaScript)) : nullptr;
+    pdf_obj *array = tree ? pdf_dict_get(ctx, tree, PDF_NAME(Names)) : nullptr;
+    if (array && pdf_is_array(ctx, array)) {
+        const int count = pdf_array_len(ctx, array);
+        for (int index = 0; index + 1 < count && entries.size() < 10000; index += 2) {
+            const char *key = pdf_to_text_string(ctx, pdf_array_get(ctx, array, index));
+            entries.append(ScriptEntry{ key ? QByteArray(key) : QByteArray(),
+                                        pdf_array_get(ctx, array, index + 1) });
+        }
+    }
+    return entries;
+}
+
+/// Rewrites the JavaScript name tree as one sorted leaf, like the
+/// embedded-files tree. Caller holds the parse lock and is inside fz_try.
+void rebuildScriptTree(fz_context *ctx, pdf_document *pdf, QList<ScriptEntry> entries)
+{
+    std::sort(entries.begin(), entries.end(),
+              [](const ScriptEntry &a, const ScriptEntry &b) { return a.name < b.name; });
+    pdf_obj *root = catalog(ctx, pdf);
+    pdf_obj *names = pdf_dict_get(ctx, root, PDF_NAME(Names));
+    if (!names) {
+        names = pdf_new_dict(ctx, pdf, 1);
+        pdf_dict_put_drop(ctx, root, PDF_NAME(Names), names);
+        names = pdf_dict_get(ctx, root, PDF_NAME(Names));
+    }
+    pdf_obj *tree = pdf_dict_get(ctx, names, PDF_NAME(JavaScript));
+    if (!tree) {
+        tree = pdf_new_dict(ctx, pdf, 1);
+        pdf_dict_put_drop(ctx, names, PDF_NAME(JavaScript), tree);
+        tree = pdf_dict_get(ctx, names, PDF_NAME(JavaScript));
+    }
+    for (ScriptEntry &entry : entries)
+        entry.action = pdf_keep_obj(ctx, entry.action);
+    pdf_obj *array = pdf_new_array(ctx, pdf, int(entries.size()) * 2);
+    for (const ScriptEntry &entry : entries) {
+        pdf_array_push_drop(ctx, array, pdf_new_text_string(ctx, entry.name.constData()));
+        pdf_array_push(ctx, array, entry.action);
+    }
+    pdf_dict_del(ctx, tree, PDF_NAME(Kids));
+    pdf_dict_put_drop(ctx, tree, PDF_NAME(Names), array);
+    for (const ScriptEntry &entry : entries)
+        pdf_drop_obj(ctx, entry.action);
+}
+
+QString scriptCode(fz_context *ctx, pdf_obj *action)
+{
+    if (!action)
+        return {};
+    pdf_obj *js = pdf_dict_gets(ctx, action, "JS");
+    if (!js)
+        return {};
+    if (const char *text = pdf_to_text_string(ctx, js))
+        return QString::fromUtf8(text);
+    if (pdf_is_stream(ctx, js)) {
+        fz_buffer *buffer = pdf_load_stream(ctx, js);
+        unsigned char *data = nullptr;
+        const size_t length = buffer ? fz_buffer_storage(ctx, buffer, &data) : 0;
+        const QString code = data ? QString::fromUtf8(reinterpret_cast<const char *>(data),
+                                                      qsizetype(length))
+                                  : QString();
+        fz_drop_buffer(ctx, buffer);
+        return code;
+    }
+    return {};
+}
+
+} // namespace
+
+QList<JavaScriptAction> PdfDocument::javaScriptActions() const
+{
+    QList<JavaScriptAction> result;
+    if (!m_pdf)
+        return result;
+    fz_context *ctx = MuContext::forThread();
+    const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
+    fz_try(ctx) {
+        for (const ScriptEntry &entry : collectScripts(ctx, m_pdf)) {
+            JavaScriptAction action;
+            action.name = QString::fromUtf8(entry.name);
+            action.code = scriptCode(ctx, entry.action);
+            result.append(action);
+        }
+    }
+    fz_catch(ctx) {
+        qCWarning(lcPdf) << "Could not list JavaScript:" << MuContext::lastError(ctx);
+        return {};
+    }
+    return result;
+}
+
+bool PdfDocument::addJavaScript(const QString &name, const QString &code)
+{
+    if (!m_pdf || name.trimmed().isEmpty())
+        return false;
+    ensureStructure();
+    fz_context *ctx = MuContext::forThread();
+    const QByteArray key = name.trimmed().toUtf8();
+    const QByteArray source = code.toUtf8();
+    bool added = false;
+    {
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
+        fz_var(added);
+        fz_try(ctx) {
+            QList<ScriptEntry> entries = collectScripts(ctx, m_pdf);
+            entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                         [&](const ScriptEntry &entry) {
+                                             return entry.name == key;
+                                         }),
+                          entries.end());
+            pdf_obj *action = pdf_add_new_dict(ctx, m_pdf, 2);
+            pdf_obj *typeKey = pdf_new_name(ctx, "S");
+            pdf_dict_put_drop(ctx, action, typeKey, pdf_new_name(ctx, "JavaScript"));
+            pdf_drop_obj(ctx, typeKey);
+            pdf_obj *jsKey = pdf_new_name(ctx, "JS");
+            pdf_dict_put_text_string(ctx, action, jsKey, source.constData());
+            pdf_drop_obj(ctx, jsKey);
+            entries.append(ScriptEntry{ key, action });
+            rebuildScriptTree(ctx, m_pdf, entries);
+            pdf_drop_obj(ctx, action);
+            added = true;
+        }
+        fz_catch(ctx) {
+            qCWarning(lcPdf) << "Could not add JavaScript:" << MuContext::lastError(ctx);
+            return false;
+        }
+    }
+    if (added)
+        markEdited();
+    return added;
+}
+
+bool PdfDocument::removeJavaScript(const QString &name)
+{
+    if (!m_pdf || name.trimmed().isEmpty())
+        return false;
+    ensureStructure();
+    fz_context *ctx = MuContext::forThread();
+    const QByteArray key = name.trimmed().toUtf8();
+    bool removed = false;
+    {
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
+        fz_var(removed);
+        fz_try(ctx) {
+            QList<ScriptEntry> entries = collectScripts(ctx, m_pdf);
+            const int before = int(entries.size());
+            entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                         [&](const ScriptEntry &entry) {
+                                             return entry.name == key;
+                                         }),
+                          entries.end());
+            if (int(entries.size()) != before) {
+                rebuildScriptTree(ctx, m_pdf, entries);
+                removed = true;
+            }
+        }
+        fz_catch(ctx) {
+            qCWarning(lcPdf) << "Could not remove JavaScript:" << MuContext::lastError(ctx);
+            return false;
+        }
+    }
+    if (removed)
+        markEditedRequiringFullRewrite();
+    return removed;
+}
+
+int PdfDocument::removeAllJavaScript()
+{
+    if (!m_pdf)
+        return 0;
+    ensureStructure();
+    fz_context *ctx = MuContext::forThread();
+    int removed = 0;
+    {
+        const std::lock_guard<std::recursive_mutex> guard(m_parseMutex);
+        fz_var(removed);
+        fz_try(ctx) {
+            removed = int(collectScripts(ctx, m_pdf).size());
+            pdf_obj *root = catalog(ctx, m_pdf);
+            pdf_obj *names = pdf_dict_get(ctx, root, PDF_NAME(Names));
+            if (names)
+                pdf_dict_del(ctx, names, PDF_NAME(JavaScript));
+            // Scripts also hide in open/additional actions; removing only
+            // the name tree would leave them running on open.
+            pdf_dict_dels(ctx, root, "OpenAction");
+            pdf_dict_del(ctx, root, PDF_NAME(AA));
+            for (int index = 0; index < m_pageCount; ++index) {
+                pdf_obj *pageObject = pdf_lookup_page_obj(ctx, m_pdf, index);
+                if (pageObject)
+                    pdf_dict_del(ctx, pageObject, PDF_NAME(AA));
+            }
+        }
+        fz_catch(ctx) {
+            qCWarning(lcPdf) << "Could not remove JavaScript:" << MuContext::lastError(ctx);
+            return 0;
+        }
+    }
+    if (removed > 0)
+        markEditedRequiringFullRewrite();
+    return removed;
+}
 
 } // namespace sweet::core

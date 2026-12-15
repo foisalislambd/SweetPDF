@@ -4,12 +4,14 @@
 #include "core/pdf/PdfPage.h"
 
 #include <QByteArray>
+#include <QRectF>
 #include <QImage>
 #include <QList>
 #include <QSizeF>
 #include <QString>
 #include <QStringList>
 
+#include <functional>
 #include <memory>
 #include <mutex>
 
@@ -105,6 +107,49 @@ struct OptionalLayer
     int index = 0;
     QString name;
     bool enabled = true;
+    /// In the default configuration's /Locked list: the author asked that
+    /// readers not toggle it, so setLayerEnabled refuses.
+    bool locked = false;
+};
+
+/// One font used by the document, from page/form resources.
+struct FontInfo
+{
+    QString name;      ///< BaseFont without the subset tag.
+    QString type;      ///< Subtype: Type1, TrueType, Type0, CIDFontType2, …
+    bool embedded = false; ///< A FontFile stream is present.
+    bool subset = false;   ///< Name carried an ABCDEF+ subset tag.
+};
+
+/// A document-level JavaScript action from the JavaScript name tree.
+struct JavaScriptAction
+{
+    QString name;
+    QString code;
+};
+
+/// One page's hits from a document-wide search.
+struct DocumentSearchHit
+{
+    int pageIndex = -1;
+    QList<TextRange> ranges;
+};
+
+struct DocumentSearchResult
+{
+    QList<DocumentSearchHit> hits;
+    int totalHits = 0;
+    int pagesScanned = 0;
+    bool cancelled = false;
+    QString error; ///< Set when a regular expression does not compile.
+};
+
+struct TextStats
+{
+    qint64 words = 0;
+    qint64 characters = 0; ///< Non-whitespace characters.
+    int pagesScanned = 0;
+    bool cancelled = false;
 };
 
 /// A named optional-content configuration (the presets in the PDF's OCProperties).
@@ -348,6 +393,46 @@ public:
     /// Shows or hides one layer and drops cached rasters. Returns false when
     /// `index` is not a layer of this document.
     bool setLayerEnabled(int index, bool enabled);
+    /// Adds an optional-content group. It appears in layers() after the
+    /// document is re-opened (MuPDF caches the layer list); the returned
+    /// index is its position in the OCGs array. -1 on failure.
+    int addLayer(const QString &name);
+    /// Locks or unlocks a layer in the default configuration.
+    bool setLayerLocked(int index, bool locked);
+
+    /// Fonts used on pages and in the form, de-duplicated by name+type.
+    QList<FontInfo> fonts() const;
+
+    /// Document JavaScript actions. Adding one does not run it.
+    QList<JavaScriptAction> javaScriptActions() const;
+    bool addJavaScript(const QString &name, const QString &code);
+    bool removeJavaScript(const QString &name);
+    /// Removes every document script and open/additional actions.
+    int removeAllJavaScript();
+
+    /// Bookmarks as indented text, one per line: tabs for depth, then the
+    /// title, a tab, and the 1-based page number. importOutline reads the
+    /// same format back and replaces the whole outline.
+    QString exportOutline() const;
+    bool importOutline(const QString &text);
+
+    /// The page's crop box in PDF coordinates, or an empty rect.
+    QRectF pageCropBox(int index) const;
+    /// Sets the crop box directly (PDF coordinates). Must stay inside the
+    /// media box and at least half an inch on each side.
+    void setPageCropBox(int index, const QRectF &box);
+
+    /// Progress for long scans: called before each page with
+    /// (pageIndex, pageCount); return false to cancel.
+    using ScanProgress = std::function<bool(int pageIndex, int pageCount)>;
+
+    /// Searches every page, cancellably. Hits are per page in order.
+    DocumentSearchResult searchDocument(const QString &needle,
+                                        const PdfPage::FindOptions &options,
+                                        const ScanProgress &progress = {}) const;
+
+    /// Word/character counts over the text layer, cancellably.
+    TextStats textStats(const ScanProgress &progress = {}) const;
 
     QList<EmbeddedFile> embeddedFiles() const;
     /// Bytes of embedded file `index` in the list from embeddedFiles().
@@ -356,6 +441,9 @@ public:
     bool addEmbeddedFile(const QString &name, const QByteArray &data, const QString &mimeType);
     /// Removes a document-level embedded file by name. False when absent.
     bool removeEmbeddedFile(const QString &name);
+    /// Renames a document-level embedded file. False when the old name is
+    /// absent or the new name is already taken.
+    bool renameEmbeddedFile(const QString &oldName, const QString &newName);
 
     /// Marks every match as a redaction. The content stays until redactions
     /// are applied. Throws MuError when a regular expression does not compile.

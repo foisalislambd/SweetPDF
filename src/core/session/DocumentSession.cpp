@@ -228,6 +228,43 @@ bool DocumentSession::modifyAnnotation(const Annotation &before, const QColor &c
     return true;
 }
 
+bool DocumentSession::setAnnotationResolved(int pageIndex, int objectNumber, bool resolved)
+{
+    if (!m_document || !m_document->isPdf() || objectNumber == 0)
+        return false;
+    QString previous;
+    bool exists = false;
+    for (const Annotation &annotation : annotationsOnPage(pageIndex)) {
+        if (annotation.objectNumber == objectNumber) {
+            previous = annotation.state;
+            exists = true;
+            if (annotation.resolved == resolved)
+                return false;
+            break;
+        }
+    }
+    if (!exists)
+        return false;
+    m_undoStack->push(new AnnotationStateCommand(
+        this, pageIndex, objectNumber, previous,
+        resolved ? QStringLiteral("Completed") : QStringLiteral("None"),
+        resolved ? tr("Resolve comment") : tr("Reopen comment")));
+    return true;
+}
+
+bool DocumentSession::writeAnnotationState(int pageIndex, int objectNumber,
+                                           const QString &state)
+{
+    if (!m_document)
+        return false;
+    const bool changed = annotations::setState(*m_document, pageIndex, objectNumber, state);
+    if (changed) {
+        invalidatePage(pageIndex);
+        Q_EMIT annotationsChanged(pageIndex);
+    }
+    return changed;
+}
+
 QList<Annotation> DocumentSession::annotationsOnPage(int pageIndex) const
 {
     if (!m_document || !m_document->isPdf())
@@ -896,6 +933,48 @@ bool DocumentSession::removeEmbeddedFile(const QString &name)
         [=](PdfDocument &document) {
             if (!document.removeEmbeddedFile(name))
                 throw MuError(tr("There is no attachment called %1.").arg(name));
+        },
+        nullptr);
+}
+
+bool DocumentSession::renameEmbeddedFile(const QString &oldName, const QString &newName)
+{
+    if (!m_document || !m_document->isPdf())
+        return false;
+    return applyStructuralEdit(
+        tr("Rename attachment"),
+        [=](PdfDocument &document) {
+            if (!document.renameEmbeddedFile(oldName, newName))
+                throw MuError(tr("That attachment could not be renamed."));
+        },
+        nullptr);
+}
+
+bool DocumentSession::importOutline(const QString &text)
+{
+    if (!m_document || !m_document->isPdf())
+        return false;
+    const bool changed = applyStructuralEdit(
+        tr("Import bookmarks"),
+        [=](PdfDocument &document) {
+            if (!document.importOutline(text))
+                throw MuError(tr("That bookmark list could not be read."));
+        },
+        nullptr);
+    if (changed)
+        Q_EMIT outlineChanged();
+    return changed;
+}
+
+bool DocumentSession::setLayerLocked(int index, bool locked)
+{
+    if (!m_document || !m_document->isPdf())
+        return false;
+    return applyStructuralEdit(
+        locked ? tr("Lock layer") : tr("Unlock layer"),
+        [=](PdfDocument &document) {
+            if (!document.setLayerLocked(index, locked))
+                throw MuError(tr("That layer could not be locked or unlocked."));
         },
         nullptr);
 }
