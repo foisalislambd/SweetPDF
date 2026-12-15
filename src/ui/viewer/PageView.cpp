@@ -390,7 +390,12 @@ void PageView::updateFitZoom(bool keepReadingPosition)
     // Only anchor when the centre is actually on a page. During opening the
     // viewport is resized several times before the fit settles, and anchoring
     // a background point walks the document away from the first page.
+    // A large zoom jump is the opening fit settling, not a resize: the centre
+    // then is the middle of the document, and anchoring it would open the
+    // document on a later page. A real resize changes the fit zoom a little
+    // at a time, so only anchor for small changes on an actual page.
     keepReadingPosition = keepReadingPosition
+        && std::abs(zoom - m_session->zoom()) <= zoom * 0.25
         && pageAt(viewport()->rect().center()) != nullptr;
     if (keepReadingPosition) {
         m_zoomAnchorViewport = viewport()->rect().center();
@@ -1447,10 +1452,6 @@ void PageView::mousePressEvent(QMouseEvent *event)
         QPointF pagePoint;
         PageItem *item = pageAt(event->position().toPoint(), &pagePoint);
         const core::Tool tool = m_session->tool();
-        qWarning("DBG press pos=%d,%d item=%d tool=%d pagePoint=%.1f,%.1f zoom=%.2f",
-                 int(event->position().x()), int(event->position().y()),
-                 item ? item->pageIndex() : -1, int(tool), pagePoint.x(), pagePoint.y(),
-                 m_session->zoom());
 
         if (item) {
             const int pageIndex = item->pageIndex();
@@ -1757,9 +1758,6 @@ void PageView::mouseReleaseEvent(QMouseEvent *event)
             event->accept();
             return;
         }
-        qWarning("DBG release drawing strokes=%lld current=%lld tool=%d",
-                 (long long)m_strokes.size(), (long long)m_currentStroke.size(),
-                 int(m_session->tool()));
         commitPendingAnnotation();
         event->accept();
         return;
