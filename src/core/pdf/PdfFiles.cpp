@@ -390,7 +390,7 @@ void putName(fz_context *ctx, pdf_obj *dict, const char *key, const char *value)
 void putBool(fz_context *ctx, pdf_obj *dict, const char *key, bool value)
 {
     pdf_obj *keyObj = pdf_new_name(ctx, key);
-    pdf_dict_put_drop(ctx, dict, keyObj, pdf_new_bool(ctx, value ? 1 : 0));
+    pdf_dict_put(ctx, dict, keyObj, value ? PDF_TRUE : PDF_FALSE);
     pdf_drop_obj(ctx, keyObj);
 }
 

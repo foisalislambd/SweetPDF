@@ -333,6 +333,7 @@ void PdfDocument::readOutline()
     fz_context *ctx = MuContext::forThread();
 
     fz_outline *outline = nullptr;
+    fz_var(outline);
     fz_try(ctx)
         outline = fz_load_outline(ctx, m_document);
     fz_catch(ctx) {
@@ -632,6 +633,7 @@ void PdfDocument::saveToFile(const QString &path, const SaveOptions &options) co
     temporary.setAutoRemove(false);
     QString writePath = path;
     bool viaTemporary = false;
+    fz_var(viaTemporary);
     if (temporary.open()) {
         writePath = temporary.fileName();
         temporary.close();
@@ -984,7 +986,9 @@ bool PdfDocument::replaceTextLiteral(int index, const QString &from, const QStri
         fz_catch(ctx)
             return false;
         if (count > 0) {
-            for (int part = 0; part < count; ++part) {
+            int part = 0;
+            fz_var(part);
+            for (; part < count; ++part) {
                 pdf_obj *stream = nullptr;
                 fz_var(stream);
                 fz_try(ctx)
@@ -1001,6 +1005,8 @@ bool PdfDocument::replaceTextLiteral(int index, const QString &from, const QStri
     pdf_obj *hit = nullptr;
     QByteArray hitBytes;
     int hits = 0;
+    fz_var(hit);
+    fz_var(hits);
     for (pdf_obj *stream : streams) {
         QByteArray bytes;
         {

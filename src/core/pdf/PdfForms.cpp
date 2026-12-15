@@ -420,10 +420,10 @@ bool createField(PdfDocument &document, int pageIndex, NewFieldKind kind, const 
             if (kind != NewFieldKind::Radio) {
                 const int existing = pdf_array_len(ctx, fields);
                 for (int fieldIndex = 0; fieldIndex < existing; ++fieldIndex) {
-                    const char *name = pdf_to_text_string(
+                    const char *existingName = pdf_to_text_string(
                         ctx, pdf_dict_get(ctx, pdf_array_get(ctx, fields, fieldIndex),
                                           PDF_NAME(T)));
-                    if (name && fieldName == name)
+                    if (existingName && fieldName == existingName)
                         fz_throw(ctx, FZ_ERROR_ARGUMENT, "a field with that name exists");
                 }
             }
