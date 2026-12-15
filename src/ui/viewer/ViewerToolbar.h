@@ -20,6 +20,7 @@ class ViewerToolbar : public QWidget
 
 public:
     explicit ViewerToolbar(PageView *view);
+    ~ViewerToolbar() override { qWarning("DBG ~ViewerToolbar"); }
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;

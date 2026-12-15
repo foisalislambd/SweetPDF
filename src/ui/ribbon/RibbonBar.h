@@ -71,6 +71,7 @@ class RibbonBar : public QWidget
 
 public:
     explicit RibbonBar(QWidget *parent = nullptr);
+    ~RibbonBar() override { qWarning("DBG ~RibbonBar"); }
 
     RibbonPage *addPage(const QString &title);
 

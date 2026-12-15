@@ -30,6 +30,7 @@ class WelcomeView : public QWidget
 
 public:
     explicit WelcomeView(QWidget *parent = nullptr);
+    ~WelcomeView() override { qWarning("DBG ~WelcomeView"); }
 
     /// Newest first. Entries that no longer exist on disk are skipped.
     void setRecentFiles(const QStringList &paths);
