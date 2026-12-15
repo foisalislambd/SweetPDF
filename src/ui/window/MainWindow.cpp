@@ -117,8 +117,13 @@ core::AnnotationSpec copyOf(const core::Annotation &annotation, int pageIndex, c
             moved.append(point + delta);
         spec.strokes.append(moved);
     }
-    for (const QPointF &point : annotation.points)
-        spec.points.append(point + delta);
+    // Polygon/polyline vertices come back in the first stroke.
+    if ((annotation.type == core::AnnotationType::Polygon
+         || annotation.type == core::AnnotationType::PolyLine)
+        && !annotation.strokes.isEmpty()) {
+        for (const QPointF &point : annotation.strokes.first())
+            spec.points.append(point + delta);
+    }
     spec.lineStart = annotation.lineStart + delta;
     spec.lineEnd = annotation.lineEnd + delta;
     spec.hasLineEndpoints = annotation.type == core::AnnotationType::Line;
