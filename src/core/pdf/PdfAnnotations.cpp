@@ -283,6 +283,25 @@ Annotation describe(fz_context *ctx, pdf_annot *annot, int pageIndex)
             if (size > 0)
                 described.fontSize = size;
         }
+        if (described.type == AnnotationType::Polygon
+            || described.type == AnnotationType::PolyLine) {
+            const int vertices = pdf_annot_vertex_count(ctx, annot);
+            for (int index = 0; index < vertices; ++index) {
+                const fz_point point = pdf_annot_vertex(ctx, annot, index);
+                if (described.strokes.isEmpty())
+                    described.strokes.append(QPolygonF());
+                described.strokes.first().append(QPointF(point.x, point.y));
+            }
+        }
+    }
+    fz_catch(ctx) {
+        // Optional detail; the annotation itself is still usable.
+    }
+
+    // Separate from the block above: pdf_annot_interior_color throws for
+    // types without an interior (notes), and that must not take the reply
+    // link, review state and flags down with it.
+    fz_try(ctx) {
         pdf_obj *parent = pdf_dict_get(ctx, pdf_annot_obj(ctx, annot), PDF_NAME(IRT));
         if (parent)
             described.inReplyTo = pdf_to_num(ctx, parent);
@@ -295,16 +314,6 @@ Annotation describe(fz_context *ctx, pdf_annot *annot, int pageIndex)
         const int flags = pdf_annot_flags(ctx, annot);
         described.print = (flags & 4) != 0;  // PDF_ANNOT_IS_PRINT
         described.hidden = (flags & 2) != 0; // PDF_ANNOT_IS_HIDDEN
-        if (described.type == AnnotationType::Polygon
-            || described.type == AnnotationType::PolyLine) {
-            const int vertices = pdf_annot_vertex_count(ctx, annot);
-            for (int index = 0; index < vertices; ++index) {
-                const fz_point point = pdf_annot_vertex(ctx, annot, index);
-                if (described.strokes.isEmpty())
-                    described.strokes.append(QPolygonF());
-                described.strokes.first().append(QPointF(point.x, point.y));
-            }
-        }
     }
     fz_catch(ctx) {
         // Optional detail; the annotation itself is still usable.
